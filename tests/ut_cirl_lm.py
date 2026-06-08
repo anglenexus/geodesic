@@ -21,7 +21,7 @@ import torch
 from cirl_lm_orchestrator import (
     RewardGPT, RewardGPTConfig,
     ContextIRLReward, ContextIRLOrchestrator,
-    get_batch, compute_tf_counts, estimate_loss, get_lr,
+    get_batch, compute_tf_counts, estimate_loss, get_lr, configure_optimizers,
 )
 
 DATA_DIR = os.path.abspath(
@@ -77,8 +77,8 @@ def main():
     ).to(device)
 
     # ---- optimizer / scaler / ctx ----
-    optimizer = reward_net.configure_optimizers(
-        weight_decay=0.1, learning_rate=config['learning_rate'],
+    optimizer = configure_optimizers(
+        reward_net, weight_decay=0.1, learning_rate=config['learning_rate'],
         betas=(0.9, 0.95), device_type=device_type,
     )
     scaler = torch.cuda.amp.GradScaler(enabled=False)
