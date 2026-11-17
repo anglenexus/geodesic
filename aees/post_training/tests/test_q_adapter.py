@@ -28,6 +28,30 @@ def test_renames_text_model_keys_and_keeps_tensors(tmp_path):
     assert q_adapter.convert(tmp_path / "out", tmp_path / "again") == 3          # already in Miles' layout: unchanged
 
 
+POLICY = {"q_proj", "k_proj", "v_proj", "o_proj", "gate_proj", "up_proj", "down_proj"}
+# The thinking-on Q-function's adapter_config.json (qfunc_h1115, PEFT 0.21.2), the fields that matter
+QFUNC_H1115 = {"r": 64, "lora_alpha": 64, "lora_dropout": 0.0, "peft_type": "LORA", "use_dora": False,
+               "use_rslora": False, "rank_pattern": {}, "alpha_pattern": {}, "modules_to_save": None,
+               "target_modules": ["up_proj", "down_proj", "o_proj", "q_proj", "gate_proj", "v_proj", "k_proj"]}
+
+
+def test_policy_scope_is_the_one_in_common_sh():
+    common = (Path(__file__).resolve().parent.parent / "configs" / "common.sh").read_text()
+    assert "--lora-rank 64 --lora-alpha 64" in common
+    assert f"--target-modules {','.join(['q_proj', 'k_proj', 'v_proj', 'o_proj', 'gate_proj', 'up_proj', 'down_proj'])}" in common
+
+
+def test_the_q_function_adapter_has_the_policys_scope():
+    q_adapter.check_scope(QFUNC_H1115, 64, 64, POLICY)
+
+
+def test_scope_mismatches_are_rejected():
+    for change in ({"r": 32}, {"lora_alpha": 128}, {"target_modules": ["q_proj", "v_proj"]}, {"use_dora": True},
+                   {"rank_pattern": {"q_proj": 8}}, {"modules_to_save": ["lm_head"]}):
+        with pytest.raises(ValueError):
+            q_adapter.check_scope({**QFUNC_H1115, **change}, 64, 64, POLICY)
+
+
 def test_rejects_unexpected_keys(tmp_path):
     (tmp_path / "src").mkdir()
     save_file({"base_model.model.lm_head.lora_A.weight": torch.zeros(1)}, tmp_path / "src" / "adapter_model.safetensors")
