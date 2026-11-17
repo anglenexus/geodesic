@@ -224,6 +224,17 @@ def test_seed_minutes_cover_the_training_tasks():
     assert sorted(minutes) == sorted(tasks) and all(m > 0 for m in minutes.values())
 
 
+def test_priorities_follow_the_most_recent_trials_and_survive_a_restart(tmp_path):
+    hist = tmp_path / "history.json"
+    pool = dispatch.Pool(["a:1"], 1, {"x": 10.0, "y": 20.0}, history=str(hist), window=2)
+    for m in (50.0, 1.0, 3.0):                         # only the last 2 count: (1 + 3) / 2
+        pool.acquire("x"); pool.release("a:1", "x", m)
+    assert pool.expected("x") == 2.0 and pool.source("x") == "recent_mean"
+    assert json.loads(hist.read_text()) == {"x": [1.0, 3.0]}
+    again = dispatch.Pool(["a:1"], 1, {"x": 10.0, "y": 20.0}, history=str(hist), window=2)   # e.g. after preemption
+    assert again.expected("x") == 2.0 and again.expected("y") == 20.0
+
+
 def test_fixed_order_keeps_the_seed_minutes():                       # phase 1: longest time limit first throughout
     pool = dispatch.Pool(["a:1"], 1, {"x": 10.0, "y": 20.0}, adapt=False)
     pool.acquire("x")

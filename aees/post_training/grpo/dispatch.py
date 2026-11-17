@@ -11,6 +11,7 @@ import argparse
 import heapq
 import itertools
 import json
+import os
 import statistics
 import threading
 import time
@@ -29,16 +30,20 @@ class Server(ThreadingHTTPServer):
 class Pool:
     """Free slots per box and the waiting trials, longest expected first."""
 
-    def __init__(self, backends: list[str], slots: int, minutes: dict[str, float], adapt: bool = True):
+    def __init__(self, backends: list[str], slots: int, minutes: dict[str, float], adapt: bool = True,
+                 history: str | None = None, window: int = 16):
         self.free = {b: slots for b in backends}
         self.slots, self.seed, self.seen, self.adapt = slots, dict(minutes), {}, adapt
+        self.history, self.window = history, window        # recent minutes per task, kept across steps and restarts
+        if history and os.path.exists(history):
+            self.seen = {t: list(v)[-window:] for t, v in json.load(open(history)).items()}
         self.waiting, self.seq = [], itertools.count()
         self.granted = {}                                  # thread id -> the last acquire's decision
         self.cv = threading.Condition()
 
     def expected(self, task: str) -> float:
-        """This run's mean minutes for the task once it has one (unless adapt is off), else the seed, else the
-        seeds' mean."""
+        """Mean of the task's most recent `window` trials (this run's, plus earlier steps' through --history)
+        unless adapt is off, else the seed, else the seeds' mean."""
         if self.adapt and self.seen.get(task):
             return statistics.mean(self.seen[task])
         return self.seed.get(task, statistics.mean(self.seed.values()) if self.seed else 0.0)
@@ -46,7 +51,7 @@ class Pool:
     def source(self, task: str) -> str:
         """Where expected() gets the task's minutes: this run's mean, the seed file, or the seeds' mean."""
         if self.adapt and self.seen.get(task):
-            return "run_mean"
+            return "recent_mean"
         return "seed" if task in self.seed else "seed_mean"
 
     def acquire(self, task: str, avoid: set[str] = frozenset()) -> str:
@@ -73,8 +78,20 @@ class Pool:
         with self.cv:
             self.free[box] += 1
             if task is not None and minutes is not None:
-                self.seen.setdefault(task, []).append(minutes)
+                recent = self.seen.setdefault(task, [])
+                recent.append(minutes)
+                del recent[:-self.window]                  # only the most recent trials set the priority
+                self._save_history()
             self.cv.notify_all()
+
+    def _save_history(self) -> None:
+        """Atomic write, so a preemption mid-write leaves the previous file (caller holds the lock)."""
+        if not self.history:
+            return
+        tmp = f"{self.history}.tmp"
+        with open(tmp, "w") as f:
+            json.dump(self.seen, f)
+        os.replace(tmp, self.history)
 
     def status(self) -> dict:
         with self.cv:
@@ -208,11 +225,14 @@ def main(argv=None):
     p.add_argument("--minutes", help="JSON {task: expected minutes}; longest first")
     p.add_argument("--fixed-order", action="store_true",
                    help="keep the --minutes order (e.g. time limits) instead of switching to this run's mean minutes")
+    p.add_argument("--history", help="JSON {task: [recent minutes]}: loaded at start, rewritten after every trial, so "
+                   "priorities follow the most recent rollouts across steps, restarts and runs")
+    p.add_argument("--window", type=int, default=16, help="recent trials per task that set its priority (2 steps)")
     p.add_argument("--log", help="JSONL, one row per finished trial")
     p.add_argument("--port", type=int, default=PORT)
     a = p.parse_args(argv)
     minutes = json.load(open(a.minutes)) if a.minutes else {}
-    pool = Pool(a.backends.split(","), a.slots, minutes, adapt=not a.fixed_order)
+    pool = Pool(a.backends.split(","), a.slots, minutes, adapt=not a.fixed_order, history=a.history, window=a.window)
     server = Server(("127.0.0.1", a.port), make_handler(Dispatcher(pool, a.log)))
     print(f"dispatching to {a.backends} ({a.slots} each) on 127.0.0.1:{a.port}", flush=True)
     server.serve_forever()
