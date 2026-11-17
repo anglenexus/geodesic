@@ -54,3 +54,13 @@ def before_train_step(args, rollout_id, step_id, model, optimizer, opt_param_sch
         return result
 
     config.finalize_model_grads_func = finalize
+
+
+def post_process_rewards_all(args, samples):
+    """Gradient check with a group under grpo.infra_filter.MIN_VALID trajectories (e.g. 2 full-length ones):
+    Miles' own GRPO advantages over every whole group, nothing excluded.
+        --custom-reward-post-process-path grpo.grad_dump_hook.post_process_rewards_all"""
+    from miles.ray.rollout.train_data_conversion import _normalize_rewards_by_rollout
+
+    n, raw = args.n_samples_per_prompt, [s.get_reward_value(args) for s in samples]
+    return raw, _normalize_rewards_by_rollout(args, samples, raw, [n] * (len(samples) // n))
