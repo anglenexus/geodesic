@@ -15,7 +15,8 @@ source "$HERE/configs/pins.sh"
 DATA=${DATA:-/data}
 ROOT=$DATA/ckpt/gradcheck
 INIT=${INIT:-/root/models/qfunc_h1115}   # the same starting adapter everywhere (B != 0: A gets a gradient); Miles key layout
-ALL="ref:1:1:1:4096 tp4:4:4:1:4096 tp4_dp2:8:4:1:4096 tp4_cp2:8:4:2:2048 tp4_cp2_packed:8:4:2:8192 tp1_cp2:2:1:2:2048"
+ALL="ref:1:1:1:4096 tp4:4:4:1:4096 tp4_dp2:8:4:1:4096 tp4_cp2:8:4:2:2048 tp4_cp2_packed:8:4:2:8192 tp1_cp2:2:1:2:2048
+     ref_packed:1:1:1:8192 tp4_packed:4:4:1:8192"   # the last two: the same layouts packed (noise floor)
 CASES=${CASES:-ref tp4 tp4_dp2 tp4_cp2 tp4_cp2_packed tp1_cp2}
 LENGTHS=2200,2600,3000,3400,3800,2400,3200,3600
 REWARDS=1,0,1,0,1,0,1,0
