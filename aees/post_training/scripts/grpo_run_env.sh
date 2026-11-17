@@ -26,7 +26,7 @@ mkdir -p "$DATA/ckpt"
   echo "SERVICES=\"SANDBOX_DATA=$DATA AGENT_PORT=11001 PHASE1_SLOTS=$SLOTS TRAIN_AGENT_CAP_SEC=900 bash scripts/ec2_box.sh serve $RUN train && RUN=$RUN SLOTS=$SLOTS MINUTES=$HERE/grpo/task_minutes_split1114.json LOCAL_SANDBOXES=1 bash scripts/links.sh start && sleep infinity\""
   case "$PROFILE" in
     vanilla) ;;
-    qinit)   echo "INIT_ADAPTER=/root/models/qfunc_h1115_peft" ;;
+    qinit)   echo "INIT_ADAPTER=/root/models/qfunc_h1115" ;;   # Miles key layout (setup.sh step 10), not the raw PEFT copy
     aux)     echo "AUX=1"; echo "AUX_BETA=${AUX_BETA:?set AUX_BETA}"; echo "Q_TEACHER=qfunc_h1115"; echo "AUX_REPLY_ONLY=1" ;;
     *) echo "PROFILE: vanilla, qinit or aux"; exit 2 ;;
   esac

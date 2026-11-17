@@ -14,7 +14,7 @@ HERE=$(cd "$(dirname "$0")/../.." && pwd)                # aees/post_training
 source "$HERE/configs/pins.sh"
 DATA=${DATA:-/data}
 ROOT=$DATA/ckpt/gradcheck
-INIT=${INIT:-/root/models/qfunc_h1115_peft}   # the same starting adapter everywhere; its B != 0, so A gets a gradient
+INIT=${INIT:-/root/models/qfunc_h1115}   # the same starting adapter everywhere (B != 0: A gets a gradient); Miles key layout
 ALL="ref:1:1:1:4096 tp4:4:4:1:4096 tp4_dp2:8:4:1:4096 tp4_cp2:8:4:2:2048 tp4_cp2_packed:8:4:2:8192 tp1_cp2:2:1:2:2048"
 CASES=${CASES:-ref tp4 tp4_dp2 tp4_cp2 tp4_cp2_packed tp1_cp2}
 LENGTHS=2200,2600,3000,3400,3800,2400,3200,3600
@@ -39,13 +39,13 @@ for c in $ALL; do
   [[ " $CASES " == *" $name "* ]] || continue
   W=$ROOT/$name
   if [ -f "$W/save/grad_dump/rank0.pt" ]; then echo "GRAD_CASE $name: done before, skipped"; continue; fi
-  rm -rf "$W"; mkdir -p "$W"
+  sudo rm -rf "$W"; mkdir -p "$W"                         # the container writes as root
   start=$(date +%s)
   GPUS=$gpus TP=$tp CP=$cp MAX_TOKENS_PER_GPU=$mt NUM_ROLLOUT=1 ROLLOUT_BATCH=1 N_SAMPLES=8 GLOBAL_BATCH=8 \
     SAVE_INTERVAL=1000 INIT_ADAPTER=$INIT PROMPT_DATA=/root/ckpt/gradcheck/prompts.jsonl \
     SAVE_DIR=/root/ckpt/gradcheck/$name/save \
     MILES_EXTRA="--debug-train-only --load-debug-rollout-data /root/ckpt/gradcheck/rollout_{rollout_id}.pt \
---custom-megatron-before-train-step-hook-path tests.gpu.grad_dump_hook.before_train_step" \
+--custom-megatron-before-train-step-hook-path grpo.grad_dump_hook.before_train_step" \
     bash "$HERE/scripts/run.sh" grpo > "$W/run.log" 2>&1 && rc=0 || rc=$?
   ranks=$(ls "$W/save/grad_dump" 2>/dev/null | wc -l)
   norm=$(grep -oE "'train/grad_norm': [0-9.e-]+" "$W/save/train.log" 2>/dev/null | tail -1 | grep -oE "[0-9.e-]+$" || true)
