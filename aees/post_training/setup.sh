@@ -99,6 +99,7 @@ git -C "$DATA/src/harbor" checkout -- agent_server src 2>/dev/null || true   # d
 git -C "$DATA/src/harbor" checkout --detach "$HARBOR_COMMIT"   # the branch can move; the commit can't
 git -C "$DATA/src/harbor" apply "$HERE/grpo/harbor_parser.patch"   # JSON parser via env var; exception type in replies
 git -C "$DATA/src/harbor" apply "$HERE/grpo/command_timeout.patch"   # Terminus-2 per-command limit (off unless set)
+git -C "$DATA/src/harbor" apply "$HERE/grpo/agent_time_cap.patch"   # agent-time cap for training rollouts (off unless set)
 (cd "$DATA/src/harbor" && uv sync)       # pip can't resolve the branch's uv-workspace dependency
 fi
 

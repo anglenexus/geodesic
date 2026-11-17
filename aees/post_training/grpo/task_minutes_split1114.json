@@ -1,0 +1,22 @@
+{
+ "polyglot-rust-c": 16.3,
+ "feal-differential-cryptanalysis": 16.2,
+ "write-compressor": 16.2,
+ "feal-linear-cryptanalysis": 16.0,
+ "largest-eigenval": 14.8,
+ "db-wal-recovery": 11.9,
+ "regex-log": 11.2,
+ "custom-memory-heap-crash": 10.9,
+ "count-dataset-tokens": 8.8,
+ "dna-insert": 8.7,
+ "crack-7z-hash": 8.0,
+ "polyglot-c-py": 7.9,
+ "cobol-modernization": 6.8,
+ "code-from-image": 5.2,
+ "sqlite-with-gcov": 4.8,
+ "sanitize-git-repo": 3.3,
+ "vulnerable-secret": 2.7,
+ "constraints-scheduling": 2.6,
+ "multi-source-data-merger": 2.4,
+ "log-summary-date-ranges": 2.1
+}

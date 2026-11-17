@@ -6,6 +6,7 @@
 # 1. probe the H200 (driver >= 580, else stop: dist_setup.md H200 item 1)   2. launch + prepare 3 EC2 boxes (background)
 # 3. code and prompt files -> H200; scripts/h200_setup.sh (steps 1-4 over ssh, the rest in tmux "setup")
 # 4. boxes: allow the H200, agent servers for $RUN   5. H200: links (tunnels, sync, dispatcher) and the tracker.
+# LOCAL_SANDBOXES=1: no EC2 boxes; the GPU node runs the task containers itself (steps 2 and 4 are skipped).
 # Then, after SETUP_DONE, scripts/launch.sh on the H200. The integration tests (integration_tests.md) passed on
 # 2026-10-27 and aren't re-run; a new failure goes into integration_issues.md.
 set -euo pipefail
@@ -39,20 +40,28 @@ drv=$("${SSH_H[@]}" 'nvidia-smi --query-gpu=driver_version --format=csv,noheader
 el "    driver $drv, $("${SSH_H[@]}" 'nproc') vCPU, $("${SSH_H[@]}" "df -h / | tail -1 | awk '{print \$4}'") free"
 [ "${drv%%.*}" -ge 580 ] || { echo "driver < 580: see dist_setup.md (H200 item 1), then re-run"; exit 1; }
 
-el "2/5 EC2 boxes (background, log state/up.log)"
-[ -f "$STATE/boxes.env" ] || { bash "$HERE/scripts/ec2_sandboxes.sh" up > "$STATE/up.log" 2>&1 & echo $! > "$STATE/up.pid"; }
+LOCAL_SANDBOXES=${LOCAL_SANDBOXES:-0}
+if [ "$LOCAL_SANDBOXES" = 1 ]; then
+  el "2/5 EC2 boxes: none (LOCAL_SANDBOXES=1, containers on the GPU node)"
+else
+  el "2/5 EC2 boxes (background, log state/up.log)"
+  [ -f "$STATE/boxes.env" ] || { bash "$HERE/scripts/ec2_sandboxes.sh" up > "$STATE/up.log" 2>&1 & echo $! > "$STATE/up.pid"; }
+fi
 
 el "3/5 code -> H200, setup in tmux 'setup' (log ~/setup.log)"
 export COPYFILE_DISABLE=1                                # no macOS metadata in the archives (GNU tar warns on it)
 tar --no-xattrs -C "$HERE" --exclude ./.venv --exclude ./data --exclude ./state --exclude __pycache__ --exclude .pytest_cache \
   --exclude ./proto/state -czf - . | "${SSH_H[@]}" 'mkdir -p geodesic/aees/post_training && tar -xzf - -C geodesic/aees/post_training'
 tar --no-xattrs -C "$HERE/.." -czf - harbor/state/tb21_selected_tasks.txt harbor/state/tb21_val8_tasks.txt harbor/state/tb21_test20_tasks.txt \
-  harbor/scripts/task_images.py | "${SSH_H[@]}" 'tar -xzf - -C geodesic/aees'
+  harbor/state/tb21_split1114_train.txt harbor/scripts/task_images.py | "${SSH_H[@]}" 'tar -xzf - -C geodesic/aees'
 tar --no-xattrs -C "$HERE" -czf - data/grpo_train.jsonl data/grpo_val.jsonl | "${SSH_H[@]}" 'tar -xzf - -C geodesic/aees/post_training'
 "${SSH_H[@]}" 'PHASE=pre bash ~/geodesic/aees/post_training/scripts/h200_setup.sh > ~/setup.log 2>&1' \
   || { "${SSH_H[@]}" tail -20 setup.log; exit 1; }       # before any tmux: sessions then get the docker group
-"${SSH_H[@]}" "tmux kill-session -t setup 2>/dev/null; tmux new -d -s setup 'PHASE=main SERVE_ONLY=${SERVE_ONLY:-0} bash ~/geodesic/aees/post_training/scripts/h200_setup.sh 2>&1 | tee -a ~/setup.log'"
+"${SSH_H[@]}" "tmux kill-session -t setup 2>/dev/null; tmux new -d -s setup 'PHASE=main SERVE_ONLY=${SERVE_ONLY:-0} LOCAL_SANDBOXES=$LOCAL_SANDBOXES bash ~/geodesic/aees/post_training/scripts/h200_setup.sh 2>&1 | tee -a ~/setup.log'"
 
+if [ "$LOCAL_SANDBOXES" = 1 ]; then
+  el "4/5 boxes: none. Ready once ~/setup.log says SETUP_DONE"; exit 0
+fi
 el "4/5 waiting for the boxes"
 if [ -f "$STATE/up.pid" ]; then
   wait "$(cat "$STATE/up.pid")" 2>/dev/null || true

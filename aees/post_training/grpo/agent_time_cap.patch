@@ -1,0 +1,17 @@
+diff --git a/agent_server/trial_runner.py b/agent_server/trial_runner.py
+index 5cb2d37..f49fb48 100644
+--- a/agent_server/trial_runner.py
++++ b/agent_server/trial_runner.py
+@@ -394,6 +394,12 @@ async def _run_trial(request: RunRequest) -> dict[str, Any]:
+                     else request.model
+                 ),
+                 override_timeout_sec=_state.agent_timeout_sec,
++                # training rollouts only: agent time = min(task.toml limit, this); unset in evaluations
++                max_timeout_sec=(
++                    float(os.getenv("HARBOR_AGENT_MAX_TIMEOUT_SEC"))
++                    if os.getenv("HARBOR_AGENT_MAX_TIMEOUT_SEC")
++                    else None
++                ),
+                 override_setup_timeout_sec=_state.agent_setup_timeout_sec,
+                 env=agent_env,
+                 kwargs=agent_kwargs,
