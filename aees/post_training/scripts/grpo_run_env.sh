@@ -17,7 +17,7 @@ mkdir -p "$DATA/ckpt"
 {
   echo "NODE_PROFILE=h100x8"
   echo "TP=${TP:-4}"
-  echo "CP=${CP:-1}"
+  echo "CP=${CP:-2}"                 # TP4 x CP2 (DP1) with sequence parallel: E1, e4_kill_cp2
   echo "ACTOR_WORLD_SIZE=8"
   echo "NUM_ROLLOUT=${NUM_ROLLOUT:-50}"
   echo "PROMPT_DATA=/root/post_training/data/grpo_train_split1114.jsonl"
