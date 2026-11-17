@@ -1,6 +1,11 @@
 """GPU test of --opd-baseline exact: checks Miles' dumped train data against an independent HF computation.
 
-    python3 aux_q_check.py <train dump .pt> <rollout .pt> <base HF dir> <teacher HF dir> <coef>
+    python3 aux_q_check.py <train dump .pt or dir of rank dumps> <rollout .pt> <base HF dir> <teacher HF dir> <coef>
+        [--reply-only <think end id>]
+
+With context parallel each rank's dump holds its own rows of every sample (the zigzag halves, in the log-probs'
+layout); they are put back together with Miles' assemble_log_prob_from_cp before the comparison. --reply-only: the
+advantages carry coef·A^Q on reply tokens only (Miles' aux_reply_mask on the whole response).
 
 Reference, per sample and response position t (target x = token t+1): A^Q = Q(s_t, x) − Σ_a softmax(z_π)(a)·Q(s_t, a),
 Q = the teacher's raw logits, z_π = the base model's (the policy at step 0: LoRA B = 0). Checks Miles' aux_q against
@@ -31,9 +36,37 @@ def grpo(rewards, groups):
     return out
 
 
-def main(dump, roll, base, teacher, coef):
-    d = torch.load(dump, weights_only=False)
-    data = d.get("rollout_data", d)
+def load_dump(dump: str) -> dict:
+    """One rank's rollout data, or, for a directory of rank dumps (context parallel, TP rank 0 of each CP rank),
+    the per-sample aux_q and advantages put back together over the CP ranks."""
+    p = Path(dump)
+    if p.is_file():
+        d = torch.load(p, weights_only=False)
+        return d.get("rollout_data", d)
+    dumps = [torch.load(f, weights_only=False) for f in sorted(p.glob("*.pt"))]
+    assert dumps, f"no dumps in {dump}"
+    by_cp = {d["cp_rank"]: d for d in dumps}
+    cp, fmt = dumps[0]["cp_size"], dumps[0]["qkv_format"]
+    assert sorted(by_cp) == list(range(cp)) and len(dumps) == cp, "one dump per CP rank (DP 1) expected"
+    data = dict(by_cp[0]["rollout_data"])
+    if cp == 1:
+        return data
+    from miles.backends.training_utils.data.context_parallel import assemble_log_prob_from_cp
+
+    seq = [x["rollout_data"] for x in (by_cp[r] for r in range(cp))]
+    assert all([int(i) for i in x["sample_indices"]] == [int(i) for i in data["sample_indices"]] for x in seq)
+    msl = data.get("max_seq_lens")
+    for key in ("aux_q", "advantages"):
+        data[key] = [assemble_log_prob_from_cp({r: torch.as_tensor(seq[r][key][j]).float().cpu() for r in range(cp)},
+                                               data["total_lengths"][j], data["response_lengths"][j], cp, fmt,
+                                               msl[j] if msl is not None else None)
+                     for j in range(len(data["aux_q"]))]
+    print(f"assembled aux_q and advantages from {cp} context-parallel ranks")
+    return data
+
+
+def main(dump, roll, base, teacher, coef, think_end=None):
+    data = load_dump(dump)
     print("dump keys:", sorted(k for k in data if not k.startswith("_"))[:40])
     samples = torch.load(roll, weights_only=False)["samples"]
     pi_model, q_model = load(base), load(teacher)
@@ -57,7 +90,12 @@ def main(dump, roll, base, teacher, coef):
         c = torch.corrcoef(torch.stack([got, ref]))[0, 1].item()
         worst = max(worst, err); corr_in.append(c)
         adv = torch.as_tensor(data["advantages"][j]).float().cuda()
-        diff = (adv - g[i].item() - coef * got).abs().max().item()
+        aux = got
+        if think_end is not None:                                   # --opd-aux-reply-only
+            from miles.backends.training_utils.loss.hub.opd import aux_reply_mask
+
+            aux = got * aux_reply_mask(torch.tensor(s["tokens"][-R:]), torch.tensor(s["loss_mask"]), think_end).cuda()
+        diff = (adv - g[i].item() - coef * aux).abs().max().item()
         print(f"sample {i} (row {j}): R={R} rel_err={err:.4f} corr={c:.5f} |adv - grpo - coef*aux_q|max={diff:.2e} "
               f"aux_q mean={got.mean():.3f} std={got.std():.3f}")
         assert diff < 1e-3, "advantages != GRPO + coef·A^Q"
@@ -66,4 +104,5 @@ def main(dump, roll, base, teacher, coef):
 
 
 if __name__ == "__main__":
-    main(sys.argv[1], sys.argv[2], sys.argv[3], sys.argv[4], float(sys.argv[5]))
+    a = sys.argv[1:]
+    main(a[0], a[1], a[2], a[3], float(a[4]), int(a[6]) if len(a) > 6 and a[5] == "--reply-only" else None)

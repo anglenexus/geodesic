@@ -26,10 +26,10 @@ index bc1eb7fb1e..6d48467296 100644
                      not self.args.use_rollout_logprobs or self.args.get_mismatch_metrics
 diff --git a/miles/backends/megatron_utils/aux_q.py b/miles/backends/megatron_utils/aux_q.py
 new file mode 100644
-index 0000000000..5e22038789
+index 0000000000..fe9a9809ea
 --- /dev/null
 +++ b/miles/backends/megatron_utils/aux_q.py
-@@ -0,0 +1,181 @@
+@@ -0,0 +1,184 @@
 +"""--opd-baseline exact (aees auxiliary reward): the teacher's per-token advantage against the policy,
 +
 +    A^Q(s, x) = Q(s, x) − Σ_a π(a|s)·Q(s, a)
@@ -45,7 +45,10 @@ index 0000000000..5e22038789
 +Tensor parallel: the policy logits and the output layer's weight are split by vocabulary (rank r holds entries
 +[r·V/tp, (r+1)·V/tp)), so the softmax normalizer, Σ_a π·Q and Q(s, x) are reduced over the tensor-parallel group. With
 +sequence parallel the output layer's input is split by sequence; each rank saves its own slice and the policy pass
-+gathers them back. Context and pipeline parallel size 1 only. Every rank keeps its files in its own directory.
++gathers them back. Context parallel: a rank holds its own rows of each sequence (the zigzag halves); get_responses
++slices the hidden states exactly as the log-probs, so A^Q comes out in the local layout the log-probs, advantages
++and loss masks share (training_utils/data/context_parallel.py). Pipeline parallel size 1 only. Every rank keeps its
++files in its own directory.
 +"""
 +import os
 +import shutil
@@ -276,7 +279,7 @@ index c84d2fe1e6..67aec56a03 100644
  
  
 diff --git a/miles/backends/training_utils/loss/hub/opd.py b/miles/backends/training_utils/loss/hub/opd.py
-index 2635604bcc..d97194c26d 100644
+index 2635604bcc..70d88848d5 100644
 --- a/miles/backends/training_utils/loss/hub/opd.py
 +++ b/miles/backends/training_utils/loss/hub/opd.py
 @@ -31,6 +31,9 @@ def apply_opd_kl_to_advantages(
@@ -289,7 +292,7 @@ index 2635604bcc..d97194c26d 100644
      if precomputed_reverse_kls is not None:
          if len(advantages) != len(precomputed_reverse_kls):
              raise ValueError(
-@@ -92,3 +95,55 @@ def apply_opd_kl_to_advantages(
+@@ -92,3 +95,63 @@ def apply_opd_kl_to_advantages(
  
      # Store reverse KL for logging.
      rollout_data["opd_reverse_kl"] = reverse_kls
@@ -311,16 +314,24 @@ index 2635604bcc..d97194c26d 100644
 +        raise ValueError("--opd-baseline exact needs aux_q and teacher_log_probs (teacher pass, then policy pass).")
 +    if not (len(advantages) == len(aux_q) == len(student_log_probs) == len(teacher_log_probs)):
 +        raise ValueError(f"OPD length mismatch: advantages={len(advantages)}, aux_q={len(aux_q)}.")
-+    reply_only = getattr(args, "opd_aux_reply_only", False)
++    reply_masks = None
++    if getattr(args, "opd_aux_reply_only", False):
++        # Built on the whole response, then cut to this rank's rows the way the loss masks are (identity at CP 1).
++        from miles.backends.training_utils.data.context_parallel import get_local_response_loss_masks
++
++        response_lengths = rollout_data["response_lengths"]
++        full = [aux_reply_mask(torch.as_tensor(rollout_data["tokens"][i])[-response_lengths[i]:],
++                               rollout_data["loss_masks"][i], args.opd_think_end_token_id)
++                for i in range(len(advantages))]
++        reply_masks = get_local_response_loss_masks(rollout_data["total_lengths"], response_lengths, full,
++                                                    args.qkv_format, rollout_data.get("max_seq_lens"))
 +    reverse_kls = []
 +    for i, adv in enumerate(advantages):
 +        a = aux_q[i].detach().to(device=adv.device, dtype=adv.dtype)
 +        if a.shape != adv.shape:
 +            raise ValueError(f"OPD shape mismatch at sample {i}: advantages={tuple(adv.shape)}, aux_q={tuple(a.shape)}.")
-+        if reply_only:
-+            n = adv.shape[0]
-+            tokens = torch.as_tensor(rollout_data["tokens"][i])[-n:]
-+            a = a * aux_reply_mask(tokens, rollout_data["loss_masks"][i], args.opd_think_end_token_id).to(a.device)
++        if reply_masks is not None:
++            a = a * reply_masks[i].to(device=a.device, dtype=a.dtype)
 +        advantages[i] = adv + args.opd_kl_coef * a
 +        reverse_kls.append(student_log_probs[i].detach() - teacher_log_probs[i].detach().to(adv.device))
 +    rollout_data["opd_reverse_kl"] = reverse_kls
@@ -360,7 +371,7 @@ index 53b23952f0..c1227e859f 100644
          )
      return specs
 diff --git a/miles/utils/arguments.py b/miles/utils/arguments.py
-index 32860e8d78..d6facb3402 100644
+index 32860e8d78..83af283da5 100644
 --- a/miles/utils/arguments.py
 +++ b/miles/utils/arguments.py
 @@ -1930,6 +1930,31 @@ def get_miles_extra_args_provider(add_custom_arguments=None):
@@ -375,7 +386,7 @@ index 32860e8d78..d6facb3402 100644
 +                help=(
 +                    "'student_logp': default OPD, advantages -= coef * (log pi(x) - log p_teacher(x)). 'exact' (aees "
 +                    "auxiliary reward): advantages += coef * (Q(s,x) - sum_a pi(a|s) Q(s,a)), Q = the teacher's raw "
-+                    "logits; the baseline is V(s) under pi, no entropy term. Megatron teacher, CP = PP = 1."
++                    "logits; the baseline is V(s) under pi, no entropy term. Megatron teacher, PP = 1."
 +                ),
 +            )
 +            parser.add_argument(
@@ -412,7 +423,7 @@ index 32860e8d78..d6facb3402 100644
              return parser
  
          def add_router_arguments(parser):
-@@ -3645,7 +3680,19 @@ def miles_validate_args(args):
+@@ -3645,7 +3680,21 @@ def miles_validate_args(args):
  
              parse_teacher_urls(args.opd_teacher_urls)  # fail fast on malformed/duplicate entries
  
@@ -420,8 +431,10 @@ index 32860e8d78..d6facb3402 100644
 +        if args.opd_baseline == "exact":
 +            if args.opd_type != "megatron" or args.opd_log_prob_top_k > 0 or args.true_on_policy_mode:
 +                raise ValueError("--opd-baseline exact needs --opd-type megatron, no top-k, no true-on-policy mode.")
-+            if (args.context_parallel_size, args.pipeline_model_parallel_size) != (1, 1):
-+                raise ValueError("--opd-baseline exact supports CP = PP = 1 only.")
++            if args.pipeline_model_parallel_size != 1:
++                raise ValueError("--opd-baseline exact supports PP = 1 only.")
++            if args.allgather_cp:   # the log-probs are redistributed after the all-gather; A^Q is not
++                raise ValueError("--opd-baseline exact supports zigzag context parallel only, not --allgather-cp.")
 +        if args.opd_aux_reply_only and (args.opd_baseline != "exact" or args.opd_think_end_token_id is None):
 +            raise ValueError("--opd-aux-reply-only needs --opd-baseline exact and --opd-think-end-token-id.")
 +        if args.opd_teacher_lora_path is not None:

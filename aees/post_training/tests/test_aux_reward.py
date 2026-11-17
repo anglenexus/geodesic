@@ -180,16 +180,55 @@ def test_reply_mask_marks_tokens_after_each_turns_first_think_end():
         reply_mask(tokens, mask[:-1], END)
 
 
-def test_reply_only_adds_aq_on_reply_tokens_only():
+@pytest.fixture
+def local_masks(monkeypatch):
+    """Stands in for Miles' get_local_response_loss_masks (training_utils/data/context_parallel.py): `cut` maps a
+    whole-response mask to this rank's rows; the identity is context parallel size 1."""
+    import sys
+    import types
+
+    state = {"cut": lambda m: m, "calls": []}
+
+    def get_local_response_loss_masks(total_lengths, response_lengths, loss_masks, qkv_format="thd",
+                                      max_seq_lens=None):
+        state["calls"].append([len(m) for m in loss_masks])
+        return [state["cut"](m) for m in loss_masks]
+
+    names = ["miles", "miles.backends", "miles.backends.training_utils", "miles.backends.training_utils.data"]
+    for n in names:
+        monkeypatch.setitem(sys.modules, n, types.ModuleType(n))
+    cp = types.ModuleType("miles.backends.training_utils.data.context_parallel")
+    cp.get_local_response_loss_masks = get_local_response_loss_masks
+    monkeypatch.setitem(sys.modules, cp.__name__, cp)
+    return state
+
+
+def reply_only_data(aq, local_len):
     response = [1, END, 3, 4, 5, 6, END, 8]
-    loss_mask = [1, 1, 1, 0, 1, 1, 1, 1]
+    return {"aux_q": [aq], "teacher_log_probs": [torch.zeros(local_len)], "tokens": [[7, 7, 7] + response],
+            "loss_masks": [torch.tensor([1, 1, 1, 0, 1, 1, 1, 1])], "response_lengths": [8], "total_lengths": [11]}
+
+
+REPLY = Namespace(opd_kl_coef=2.0, opd_aux_reply_only=True, opd_think_end_token_id=END, qkv_format="thd")
+
+
+def test_reply_only_adds_aq_on_reply_tokens_only(local_masks):
     aq = torch.arange(1.0, 9.0)
-    data = {"aux_q": [aq], "teacher_log_probs": [torch.zeros(8)], "tokens": [[7, 7, 7] + response],
-            "loss_masks": [torch.tensor(loss_mask)]}
     adv = [torch.zeros(8)]
-    apply_exact(Namespace(opd_kl_coef=2.0, opd_aux_reply_only=True, opd_think_end_token_id=END), data, adv,
-                [torch.zeros(8)])
+    apply_exact(REPLY, reply_only_data(aq, 8), adv, [torch.zeros(8)])
     torch.testing.assert_close(adv[0], 2.0 * aq * torch.tensor([0, 0, 1, 0, 0, 0, 0, 1.0]))
+
+
+def test_reply_only_under_context_parallel_cuts_the_whole_response_mask(local_masks):
+    # This rank holds response rows 0-1 and 6-7 (a zigzag split): A^Q and the advantages come in that local layout.
+    # The reply mask must be built on the whole response, then cut like the loss masks, not taken from its tail.
+    rows = [0, 1, 6, 7]
+    local_masks["cut"] = lambda m: m[rows]
+    aq = torch.tensor([1.0, 2.0, 7.0, 8.0])
+    adv = [torch.zeros(4)]
+    apply_exact(REPLY, reply_only_data(aq, 4), adv, [torch.zeros(4)])
+    assert local_masks["calls"] == [[8]]                                   # the whole response went to the cut
+    torch.testing.assert_close(adv[0], 2.0 * aq * torch.tensor([0, 0, 0, 1.0]))
 
 
 def test_the_think_end_id_is_the_tokenizers():
