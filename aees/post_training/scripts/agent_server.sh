@@ -21,6 +21,7 @@ export DOCKER_PRUNE_INTERVAL_SEC=1e9               # off: its `docker image prun
 mkdir -p "$DATA/trials/$RUN" "$DATA/monitor/$RUN"
 export DASHBOARD_LOG_PATH=$DATA/monitor/$RUN/agent_requests.jsonl   # the server's request log (default: under /data)
 cd "$DATA/src/harbor"
-uv run python miles_agent_server.py --host 127.0.0.1 --port 11000 --max-concurrent "${CONCURRENCY:-16}" \
+uv run python miles_agent_server.py --host 127.0.0.1 --port "${AGENT_PORT:-11000}" --max-concurrent "${CONCURRENCY:-16}" \
   --dashboard-port 0 --trials-dir "$DATA/trials/$RUN" 2>&1 | tee -a "$DATA/trials/$RUN/agent_server.log"
-# 16 at once (D14); no --agent-timeout, so each task's own timeout applies
+# 16 at once (D14); no --agent-timeout, so each task's own timeout applies. Training rollouts only:
+# HARBOR_AGENT_MAX_TIMEOUT_SEC caps it at min(task limit, cap) (grpo/agent_time_cap.patch; never set for evaluations)
