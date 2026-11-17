@@ -33,6 +33,7 @@ class Pool:
         self.free = {b: slots for b in backends}
         self.slots, self.seed, self.seen, self.adapt = slots, dict(minutes), {}, adapt
         self.waiting, self.seq = [], itertools.count()
+        self.granted = {}                                  # thread id -> the last acquire's decision
         self.cv = threading.Condition()
 
     def expected(self, task: str) -> float:
@@ -41,6 +42,12 @@ class Pool:
         if self.adapt and self.seen.get(task):
             return statistics.mean(self.seen[task])
         return self.seed.get(task, statistics.mean(self.seed.values()) if self.seed else 0.0)
+
+    def source(self, task: str) -> str:
+        """Where expected() gets the task's minutes: this run's mean, the seed file, or the seeds' mean."""
+        if self.adapt and self.seen.get(task):
+            return "run_mean"
+        return "seed" if task in self.seed else "seed_mean"
 
     def acquire(self, task: str, avoid: set[str] = frozenset()) -> str:
         """Block until this trial is the longest waiting one and a box has a slot; returns the box."""
@@ -52,6 +59,10 @@ class Pool:
             heapq.heappop(self.waiting)
             box = max(self._open(avoid), key=self.free.get)   # least-loaded box
             self.free[box] -= 1
+            self.granted[threading.get_ident()] = {         # the decision, for the trial's log row
+                "expected_min": round(-entry[0], 3), "expected_src": self.source(task),
+                "queue_seq": entry[1], "waiting_after": len(self.waiting),
+                "running_after": sum(self.slots - n for n in self.free.values())}
             self.cv.notify_all()
             return box
 
@@ -115,12 +126,15 @@ class Dispatcher:
                 reply = error_reply(f"{box}: {e!r}")
             else:
                 self.pool.release(box, task, (time.time() - start) / 60)
-            self.record(task, box, queued, start, reply)
+            self.record(task, box, queued, start, reply, self.pool.granted.pop(threading.get_ident(), {}))
             return reply
 
-    def record(self, task: str, box: str, queued: float, start: float, reply: dict) -> None:
+    def record(self, task: str, box: str, queued: float, start: float, reply: dict, decision: dict | None = None) -> None:
+        """One row per trial, with the priority it was started on (expected minutes and where they came from,
+        queue order, queue and slot occupancy at the start), so ordering policies can be compared afterwards."""
         row = {"task": task, "box": box, "queued": round(queued, 3), "start": round(start, 3),
-               "end": round(time.time(), 3), "reward": reply.get("reward"), "exit_status": reply.get("exit_status")}
+               "end": round(time.time(), 3), "reward": reply.get("reward"), "exit_status": reply.get("exit_status"),
+               **(decision or {})}
         with self.lock:
             self.done += 1
             if self.log_path:
