@@ -20,12 +20,13 @@ mkdir -p "$W"
   || { git -C "$DATA/src/miles" checkout -- . && git -C "$DATA/src/miles" clean -fdq miles tests \
        && git -C "$DATA/src/miles" apply "$HERE/grpo/aux_reward.patch" "$HERE/grpo/resubmit_group.patch"; }
 
-export NUM_ROLLOUT=1 SAVE_INTERVAL=1                     # one step, and its checkpoint save is timed too
+export NUM_ROLLOUT=${NUM_ROLLOUT:-1} SAVE_INTERVAL=1      # one step (E4: more), each checkpoint save timed too
 EXTRA=""
 if [ "${REAL:-0}" != 1 ]; then
   sudo docker run --rm -v "$DATA/ckpt:/root/ckpt" -v "$DATA/src/miles:/root/miles" -v "$HERE:/root/post_training" \
     "$MILES_IMAGE" bash -c "pip install -e /root/miles --no-deps -q && \
       PYTHONPATH=/root/miles python3 /root/post_training/tests/gpu/e1_rollout.py /root/ckpt/$RUN/rollout_0.pt"
+  for k in $(seq 1 $((NUM_ROLLOUT - 1))); do sudo ln -sf rollout_0.pt "$W/rollout_$k.pt"; done   # same batch each step
   for i in $(seq 20); do printf '{"prompt": "x%s", "metadata": {}}\n' "$i"; done > "$W/prompts.jsonl"
   export PROMPT_DATA=/root/ckpt/$RUN/prompts.jsonl
   EXTRA="--debug-train-only --load-debug-rollout-data /root/ckpt/$RUN/rollout_{rollout_id}.pt"
