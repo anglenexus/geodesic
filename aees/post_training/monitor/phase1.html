@@ -160,6 +160,7 @@ function hover(node, title, rows) {                        // per-mark tooltip o
   node.onblur = hideTip;
 }
 
+const STEP = new URLSearchParams(location.search).get("step");
 let tabs = [];                                             // /tabs.json: this run first, then other trackers
 const currentTab = () => decodeURIComponent(location.hash.slice(1)) || tabs[0] || "";
 async function loadTabs() {
@@ -172,7 +173,10 @@ async function loadTabs() {
 addEventListener("hashchange", () => { loadTabs(); poll(); });
 async function poll() {
   try {
-    const t = currentTab(), q = t && t !== tabs[0] ? "?tab=" + encodeURIComponent(t) : "";
+    const t = currentTab(), qs = new URLSearchParams();
+    if (t && t !== tabs[0]) qs.set("tab", t);
+    if (STEP) qs.set("step", STEP);                          // ?step=K: one GRPO step's rollout
+    const q = qs.toString() ? "?" + qs : "";
     const s = await (await fetch("/status.json" + q, {cache: "no-store"})).json();
     if (s.error) { $("status").textContent = s.error; return; }
     render(s, false);
@@ -205,8 +209,19 @@ function refCell(v, tmax, nothink, max, fmt, title) {
 
 // ---- header and tiles ----
 function header(s, snap) {
-  $("run").textContent = `Rollout baseline · ${s.run}`;
-  document.title = `${s.progress.done}/${s.planned} · ${s.run}`;
+  const st = s.step;
+  $("run").textContent = st ? `GRPO rollout · ${s.run} · step ${st.step}` : `Rollout baseline · ${s.run}`;
+  document.title = `${s.progress.done}/${s.planned} · ${s.run}${st ? " step " + st.step : ""}`;
+  if (st) {                                                  // step navigation and the step's window
+    let nav = $("stepNav");
+    if (!nav) { nav = el("span", {id: "stepNav", class: "sub"}); $("run").after(nav); }
+    const link = (k, txt) => el("a", {href: `?step=${k}${location.hash}`}, txt);
+    nav.replaceChildren(" ", st.step > 1 ? link(st.step - 1, "← step " + (st.step - 1)) : "", " ",
+      st.step <= st.logged ? link(st.step + 1, "step " + (st.step + 1) + " →") : "", " · ",
+      el("a", {href: location.pathname + location.hash}, "whole run"), " · ",
+      st.open ? `rollout in progress (queued after ${st.after ? clock(st.after) + " PT" : "start"})`
+              : `trials queued ${st.after ? clock(st.after) : "start"} – ${clock(st.until)} PT (rollout ${st.step - 1} logged by Miles)`);
+  }
   $("mode").textContent = snap ? "snapshot" : "live";
   const p = s.progress, d = p.dispatcher, now = s.generated;
   const finished = p.done >= s.planned;

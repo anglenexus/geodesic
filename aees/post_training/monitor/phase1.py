@@ -24,6 +24,15 @@ Sampled every 10 s by a background thread:
                                               histograms; every sample (with its derived tok/s, TTFT and ITL) is
                                               appended to $DATA/monitor/$RUN/serving.jsonl and read back at start
 Serves monitor/phase1.html, the snapshot at /status.json and a one-paragraph /summary.txt, on 127.0.0.1 only.
+GRPO runs, from a laptop (monitor/grpo_runs.py syncs the node's trial folders and dispatch.jsonl to --data and
+writes $DATA/monitor/$RUN/steps.json, the unix times of Miles' 'rollout K:' lines):
+    python3 monitor/phase1.py --run <run> --data ~/data/grpo_view --ssh user@node --sample-sec 60 \
+        --engine-events /data/ckpt/<run>/events/inference_controller.jsonl --port 8792
+--ssh samples the dispatcher's /status and every SGLang engine's /metrics (the engine URLs from Miles' inference
+controller events) with one read-only ssh command per --sample-sec. /status.json?step=K (the page: /?step=K) is one
+rollout: trials queued after rollout K-1's line and up to rollout K's (the open step: since the last line), the
+engine samples in that window, and the dispatcher's live counts only for the open step.
+
 Tabs (one page for several runs, never replacing an earlier one): --tab <name>=<url> adds another tracker (e.g. a
 GPU node's, through a tunnel) as a tab; /tabs.json lists them, this run first, and /status.json?tab=<name> proxies
 that tracker's snapshot, falling back to the last one it answered with (marked stale) when it doesn't answer.
@@ -33,10 +42,12 @@ from __future__ import annotations
 
 import argparse
 import ast
+import calendar
 import json
 import math
 import os
 import statistics
+import subprocess
 import threading
 import time
 import urllib.request
@@ -791,17 +802,94 @@ class Live:
                 self.sample()
             except Exception:                          # never let the sampler die; the page shows "no data"
                 pass
-            time.sleep(SAMPLE_SEC)
+            time.sleep(getattr(self, "interval", SAMPLE_SEC))
 
     def view(self) -> tuple[dict, dict | None, float | None]:
         with self.lock:
             return {p: list(h) for p, h in self.history.items()}, self.status, self.status_t
 
 
+class RemoteLive(Live):
+    """Live over ssh (a laptop following a GPU node): one read-only command per sample prints the dispatcher's
+    /status and the sglang: lines of each engine's /metrics. Engines are the server URLs in Miles' inference
+    controller events (recent lines), keyed by port; an engine that doesn't answer is sampled as down."""
+
+    def __init__(self, host: str, events: str, dispatcher: str, log: Path | None = None):
+        self.host, self.events = host, events
+        ports = []
+        if log is not None and log.exists():           # engines seen before a restart of this tracker
+            ports = sorted({ps[0] for line in log.read_text().splitlines() if (ps := decode_sample(line))})
+        super().__init__(ports, dispatcher, log)
+
+    def command(self) -> str:
+        return (f"for u in $(tail -n 400 {self.events} 2>/dev/null | grep -o '\"server_url\":\"[^\"]*\"' | "
+                f"cut -d'\"' -f4 | sort -u); do echo \"##ENGINE $u\"; if m=$(curl -sf -m 5 $u/metrics); then "
+                f"printf '%s\\n' \"$m\" | grep '^sglang:'; else echo '##DOWN'; fi; done; echo '##DISPATCH'; "
+                f"curl -s -m 5 {self.dispatcher}/status || true")
+
+    def sample(self) -> None:
+        r = subprocess.run(["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=10", "-x", self.host, self.command()],
+                           capture_output=True, text=True, timeout=120)
+        t = time.time()
+        if r.returncode != 0:
+            with self.lock:
+                self.status, self.status_t = None, t
+            return
+        reads, status, key, buf = {}, None, None, []
+        for line in r.stdout.splitlines() + ["##END"]:
+            if line.startswith("##"):
+                if key == "dispatch":
+                    try:
+                        status = json.loads("\n".join(buf))
+                    except ValueError:
+                        status = None
+                elif key is not None:
+                    reads[key] = engine_sample(None if "##DOWN" in buf else "\n".join(buf) + "\n", t)
+                key, buf = None, []
+                if line.startswith("##ENGINE "):
+                    try:
+                        key = int(line.rsplit(":", 1)[1].strip("/"))
+                    except ValueError:
+                        key = None
+                elif line == "##DISPATCH":
+                    key = "dispatch"
+            else:
+                buf.append(line)
+        lines = []
+        with self.lock:
+            for p, s in reads.items():
+                h = self.history.setdefault(p, deque(maxlen=HISTORY))
+                h.append(s)
+                s["d"] = derive(list(h)[-HISTORY:])
+                lines.append(encode_sample(p, s))
+            self.status, self.status_t = (status if isinstance(status, dict) else None), t
+        if self.log is not None and lines:
+            self.log.parent.mkdir(parents=True, exist_ok=True)
+            with self.log.open("a") as f:
+                f.write("".join(x + "\n" for x in lines))
+
+
+def folder_start(name: str) -> float | None:
+    """'<task>__<YYYYmmdd-HHMMSS>__<id>' (UTC start) -> unix seconds."""
+    try:
+        return calendar.timegm(time.strptime(name.rsplit("__", 2)[1], "%Y%m%d-%H%M%S"))
+    except (IndexError, ValueError):
+        return None
+
+
+def step_window(ends: list[float], step: int) -> tuple[float, float, bool]:
+    """(after, up to, open) of GRPO step `step`: its trials were queued after rollout step-1's log line and up to
+    rollout step's (ends: those lines' unix times); the open step (no line yet) runs to now."""
+    lo = ends[step - 2] if 2 <= step <= len(ends) + 1 else float("-inf")
+    hi = ends[step - 1] if step <= len(ends) else float("inf")
+    return lo, hi, step > len(ends)
+
+
 class Tracker:
     def __init__(self, run: str, data: Path, live: Live, planned: int = PLANNED, reference: Path | None = None,
-                 settings: Path | None = None):
-        self.run, self.live, self.planned = run, live, planned
+                 settings: Path | None = None, step_planned: int = PLANNED):
+        self.run, self.live, self.planned, self.step_planned = run, live, planned, step_planned
+        self.steps_file = data / "monitor" / run / "steps.json"
         self.settings = settings or data / "monitor" / run / "settings.json"
         self.root = data / "trials" / run
         self.folders = Folders(self.root)
@@ -810,7 +898,7 @@ class Tracker:
         self.reference_name = (reference or HERE / "phase1_reference.json").name
         self.lock = threading.Lock()                   # one snapshot at a time: Folders' cache isn't thread-safe
 
-    def snapshot(self) -> dict:
+    def snapshot(self, step: int | None = None) -> dict:
         with self.lock:
             now = time.time()
             rollouts, dispatch = jsonl_rows(self.root / "rollouts.jsonl"), jsonl_rows(self.root / "dispatch.jsonl")
@@ -820,7 +908,22 @@ class Tracker:
             settings = read_settings(self.settings)
             att = attempts(settings, self.root / "extend", self.planned)
             planned = att["planned"]
-            return {"run": self.run, "generated": now, "planned": planned,
+            step_info = None
+            if step is not None:                       # one GRPO rollout (step) of the run
+                try:
+                    ends = [float(x) for x in json.loads(self.steps_file.read_text()).get("ends", [])]
+                except (OSError, ValueError, TypeError, AttributeError):
+                    ends = []
+                lo, hi, is_open = step_window(ends, step)
+                inside = lambda t: t is not None and lo < t <= hi
+                rows = [r for r in rows if inside(r.get("queued") or r.get("start"))]
+                folders = [f for f in folders if inside(folder_start(f["folder"]))]
+                history = {p: [x for x in h if lo < x["t"] <= hi] for p, h in history.items()}
+                status = status if is_open else None
+                planned = self.step_planned
+                step_info = {"step": step, "logged": len(ends), "open": is_open,
+                             "after": None if math.isinf(lo) else lo, "until": None if math.isinf(hi) else hi}
+            return {"run": self.run, "generated": now, "planned": planned, "step": step_info,
                     "sources": {"rollouts": len(rollouts), "dispatch": len(dispatch), "folders": len(folders),
                                 "dispatcher_t": status_t, "reference": self.reference_name},
                     "progress": progress(rows, status, planned, now), "outcomes": outcomes(rows),
@@ -897,7 +1000,9 @@ def make_handler(tracker: Tracker, remote: RemoteTabs | None = None):
     class Handler(BaseHTTPRequestHandler):
         def do_GET(self):
             path, _, query = self.path.partition("?")
-            tab = dict(q.split("=", 1) for q in query.split("&") if "=" in q).get("tab", "")
+            params = dict(q.split("=", 1) for q in query.split("&") if "=" in q)
+            tab, step = params.get("tab", ""), params.get("step", "")
+            step = int(step) if step.isdigit() and int(step) > 0 else None     # one GRPO step's rollout
             if path == "/":
                 body, kind = (HERE / "phase1.html").read_bytes(), "text/html; charset=utf-8"
             elif path == "/tabs.json":
@@ -907,6 +1012,8 @@ def make_handler(tracker: Tracker, remote: RemoteTabs | None = None):
                 if snap is None:
                     return self.send_error(404)
                 body, kind = json.dumps(snap).encode(), "application/json"
+            elif path == "/status.json" and step is not None:
+                body, kind = json.dumps(tracker.snapshot(step)).encode(), "application/json"
             elif path == "/status.json":
                 body, kind = json.dumps(tracker.snapshot()).encode(), "application/json"
             elif path == "/summary.txt":
@@ -941,13 +1048,22 @@ def main(argv=None):
                     "(default $DATA/monitor/$RUN/settings.json)")
     ap.add_argument("--tab", action="append", default=[], metavar="NAME=URL",
                     help="another tracker as a tab, e.g. a GPU node's through a tunnel (repeatable)")
+    ap.add_argument("--ssh", metavar="USER@HOST", help="sample the dispatcher and engines on this host over ssh")
+    ap.add_argument("--engine-events", help="with --ssh: Miles' inference_controller.jsonl on the host (engine URLs)")
+    ap.add_argument("--sample-sec", type=float, default=SAMPLE_SEC, help="seconds between live samples")
+    ap.add_argument("--step-planned", type=int, default=PLANNED, help="trials per GRPO step (?step=K views)")
     args = ap.parse_args(argv)
     if not args.run:
         ap.error("set --run or RUN")
-    live = Live([int(p) for p in args.engine_ports.split(",") if p.strip()], args.dispatcher,
-                args.data / "monitor" / args.run / "serving.jsonl")
+    log = args.data / "monitor" / args.run / "serving.jsonl"
+    if args.ssh:
+        live = RemoteLive(args.ssh, args.engine_events or f"/data/ckpt/{args.run}/events/inference_controller.jsonl",
+                          args.dispatcher, log)
+    else:
+        live = Live([int(p) for p in args.engine_ports.split(",") if p.strip()], args.dispatcher, log)
+    live.interval = args.sample_sec
     threading.Thread(target=live.loop, daemon=True).start()
-    tracker = Tracker(args.run, args.data, live, args.planned, args.reference, args.settings_json)
+    tracker = Tracker(args.run, args.data, live, args.planned, args.reference, args.settings_json, args.step_planned)
     print(f"phase 1 tracker for {args.run}: http://127.0.0.1:{args.port}", flush=True)
     remote = RemoteTabs(parse_tabs(args.tab))
     ThreadingHTTPServer(("127.0.0.1", args.port), make_handler(tracker, remote)).serve_forever()
