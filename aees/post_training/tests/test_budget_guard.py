@@ -44,6 +44,24 @@ def test_rates_and_creation_times_come_from_the_listings(tmp_path, monkeypatch):
     assert e["i-1"]["rate"] == 1.85 and abs(time.time() - e["i-1"]["start"] - 3600) < 60
 
 
+def test_instances_waiting_for_hardware_or_stopped_are_not_billed(tmp_path, monkeypatch):
+    fake = fake_clis(tmp_path, nebius=[instance("run", "gpu-b300-sxm", "8gpu-192vcpu-2768gb", 1, "RUNNING"),
+                                       instance("wait", "gpu-b300-sxm", "8gpu-192vcpu-2768gb", 0.1, "STARTING"),
+                                       instance("fail", "gpu-b300-sxm", "8gpu-192vcpu-2768gb", 0.1, "STOPPED")], ec2=[])
+    monkeypatch.setenv("PATH", f"{fake}:{os.environ['PATH']}")
+    n = bg.nebius_live()
+    assert set(n) == {"run"} and n["run"]["rate"] == pytest.approx(78.0)
+
+
+def test_preemptible_instances_are_billed_at_the_spot_rate(tmp_path, monkeypatch):
+    spot = instance("spot", "gpu-h100-sxm", "8gpu-128vcpu-1600gb", 1, "RUNNING")
+    spot["spec"]["preemptible"] = {"on_preemption": "STOP"}
+    fake = fake_clis(tmp_path, nebius=[spot, instance("od", "gpu-h100-sxm", "8gpu-128vcpu-1600gb", 1, "RUNNING")], ec2=[])
+    monkeypatch.setenv("PATH", f"{fake}:{os.environ['PATH']}")
+    n = bg.nebius_live()
+    assert n["spot"]["rate"] == pytest.approx(11.0) and n["od"]["rate"] == pytest.approx(36.0)
+
+
 def test_hard_cap_deletes_everything_and_exits(tmp_path):
     fake = fake_clis(tmp_path, nebius=[instance("ci-1", "gpu-h200-sxm", "1gpu-16vcpu-200gb", hours_ago=30)],
                      ec2=[["i-1", "m7a.8xlarge", hours_ago(10)], ["i-2", "m7a.8xlarge", hours_ago(10)]])
@@ -76,9 +94,12 @@ def hours_ago(h: float) -> str:
     return time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(time.time() - h * 3600))
 
 
-def instance(iid, platform, preset, hours_ago):
-    return {"metadata": {"id": iid, "created_at": globals()["hours_ago"](hours_ago)},
+def instance(iid, platform, preset, hours_ago, state=None):
+    item = {"metadata": {"id": iid, "created_at": globals()["hours_ago"](hours_ago)},
             "spec": {"resources": {"platform": platform, "preset": preset}}}
+    if state:
+        item["status"] = {"state": state}
+    return item
 
 
 def fake_clis(tmp: Path, nebius: list, ec2: list) -> Path:

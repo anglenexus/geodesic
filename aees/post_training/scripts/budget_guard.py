@@ -20,11 +20,19 @@ import time
 from datetime import datetime
 from pathlib import Path
 
-NEBIUS_PROJECTS = ("project-e00qzjr2pr00d8qnh3d9xa", "project-u00wkf1akc00c0hjpbz059")   # eu-north1, us-central1
-NEBIUS_RATES = {"gpu-h100-sxm": 4.50, "gpu-h200-sxm": 5.40}                             # $/GPU-h, list price
+NEBIUS_PROJECTS = ("project-e00qzjr2pr00d8qnh3d9xa", "project-u00wkf1akc00c0hjpbz059",   # eu-north1, us-central1
+                   "project-e07vyc9pma00pgxnc6xvsy", "project-e04y3zw0bc00fjscrh8w3s",   # eu-south1, eu-west2
+                   "project-e03m88qnlc00z22k2eg00f", "project-u02n20nqig001ntg5jdh7b")   # uk-south1, us-north1 (B300)
+NEBIUS_RATES = {"gpu-h100-sxm": 4.50, "gpu-h200-sxm": 5.40,                             # $/GPU-h, list price
+                "gpu-b300-sxm": 9.75, "gpu-b300-sxm-a": 9.75}                           # 8 × B300 = $78/h (user)
 EC2_RATES = {"m7a.8xlarge": 1.85}                                                       # $/h, on demand
 EC2_REGION = "us-east-2"
 UNKNOWN_RATE = 10.0                                                                     # anything else: assume costly
+# Nebius states with no GPU bill: an instance still waiting for hardware (STARTING/CREATING; with no capacity it ends
+# STOPPED after ~6 min) or stopped. Counting them made each failed 8 × B300 attempt look like ≈ $8 (2026-11-16).
+# Once RUNNING, an instance is billed from its creation time, so a slow start is still counted.
+NEBIUS_NOT_BILLING = {"CREATING", "STARTING", "STOPPED", "ERROR"}
+NEBIUS_PREEMPTIBLE_RATES = {"gpu-h100-sxm": 11.0 / 8}                                  # 8 × H100 preemptible: $11/h (user)
 
 
 def epoch(iso: str) -> float:
@@ -46,9 +54,12 @@ def nebius_live() -> dict[str, dict] | None:
         if r.returncode != 0:
             return None
         for item in json.loads(r.stdout or "{}").get("items", []):
+            if item.get("status", {}).get("state") in NEBIUS_NOT_BILLING:
+                continue
             res = item.get("spec", {}).get("resources", {})
             gpus = int(str(res.get("preset", "1gpu")).split("gpu")[0] or 1) if "gpu" in str(res.get("preset", "")) else 1
-            rate = NEBIUS_RATES.get(res.get("platform"), UNKNOWN_RATE) * gpus
+            rates = NEBIUS_PREEMPTIBLE_RATES if item.get("spec", {}).get("preemptible") else NEBIUS_RATES
+            rate = rates.get(res.get("platform"), NEBIUS_RATES.get(res.get("platform"), UNKNOWN_RATE)) * gpus
             out[item["metadata"]["id"]] = {"rate": rate, "start": epoch(item["metadata"]["created_at"]),
                                            "cloud": "nebius", "project": project}
     return out
