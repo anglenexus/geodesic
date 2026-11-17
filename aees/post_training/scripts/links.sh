@@ -56,8 +56,13 @@ start)
     done
     tmux new-window -t links -n sync "$(sync_cmd) 2>&1 | grep -v '^$' >> $DATA/monitor/$RUN/sync.log"
   fi
+  # Priorities come from the previous step's rollout (dispatch.py --history). The run's file sits next to its
+  # checkpoints, so a restart after a preemption keeps them; a new run starts from the latest rollout (HISTORY_SEED).
+  HISTORY=${HISTORY:-$DATA/ckpt/$RUN/dispatch_history.json}
+  mkdir -p "$(dirname "$HISTORY")"
+  [ -f "$HISTORY" ] || cp "${HISTORY_SEED:-$HERE/grpo/task_history_split1114.json}" "$HISTORY"
   tmux new-window -t links -n dispatch "python3 $HERE/grpo/dispatch.py --backends ${backends%,} --slots $SLOTS \
-    --minutes ${MINUTES:-$HERE/grpo/task_minutes.json} ${DISPATCH_ARGS:-} --log $DATA/trials/$RUN/dispatch.jsonl 2>&1 | tee -a $DATA/monitor/$RUN/dispatch.log"
+    --minutes ${MINUTES:-$HERE/grpo/task_minutes.json} ${DISPATCH_ARGS:-} --history $HISTORY --log $DATA/trials/$RUN/dispatch.jsonl 2>&1 | tee -a $DATA/monitor/$RUN/dispatch.log"
   for _ in $(seq 30); do curl -sf 127.0.0.1:11000/health >/dev/null 2>&1 && break; sleep 1; done
   bash "$0" status ;;
 status)
