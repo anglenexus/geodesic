@@ -34,11 +34,11 @@ SLOTS=${SLOTS:-$([ "$LOCAL_SANDBOXES" = 1 ] && echo 45 || echo 20)}   # per box:
 DEADLINE_MIN=${DEADLINE_MIN:-$([ -n "$FULL" ] && echo 330 || echo 100)}   # 20 tasks: median 57 min, p90 59 (align_tmax_plan.md); full: 200-min task + 8 attempts
 DEST=${DEST:-s3://aees-grpo-backups-611728564241}
 if [ -n "$FULL" ]; then SET_TASKS=tb21_tmax88_tasks.txt SET_LIMITS=task_limits_tb21.json
-elif [ -n "$TRAIN_ROLLOUT" ]; then SET_TASKS=tb21_split1114_train.txt SET_LIMITS=task_minutes_split1114.json
+elif [ -n "$TRAIN_ROLLOUT" ]; then SET_TASKS=tb21_split1114_train.txt SET_LIMITS=task_minutes_split1114.json SET_REF=tb21_reference.json
 else SET_TASKS=tb21_selected_tasks.txt SET_LIMITS=task_limits.json; fi
 TASKS=${TASKS:-$HERE/../harbor/state/$SET_TASKS}
 LIMITS=${LIMITS:-$HERE/grpo/$SET_LIMITS}
-REFERENCE=${REFERENCE:-$HERE/monitor/$([ -n "$FULL" ] && echo tb21_reference.json || echo phase1_reference.json)}
+REFERENCE=${REFERENCE:-$HERE/monitor/${SET_REF:-$([ -n "$FULL" ] && echo tb21_reference.json || echo phase1_reference.json)}}
 ENGINES=${ENGINES:-4}
 if [ -n "$TRAIN_ROLLOUT" ]; then                         # GRPO's sampling; the dispatcher adapts to this run's means
   TEMPERATURE=${TEMPERATURE:-1.0} TOP_P=${TOP_P:-1.0} DISPATCH_ORDER="" SERVE_MODE=train
