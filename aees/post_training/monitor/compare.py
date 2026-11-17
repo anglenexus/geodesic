@@ -35,12 +35,20 @@ VANILLA_RUNS = ("grpo10h_1026_1924", "grpo10h_r2", "grpoc_1027_2058")    # steps
 LINE = re.compile(r"(?:log_utils|perf)\.py:\d+ - (rollout|step|perf) (\d+): (\{[^\n]*\})")
 ROLLOUT_END = re.compile(r"\[(\d{4}-\d\d-\d\d \d\d:\d\d:\d\d)[^\]\n]*\] log_utils\.py:\d+ - rollout \d+: \{")
 RESTART = re.compile(r"\[(\d{4}-\d\d-\d\d \d\d:\d\d:\d\d)[^\]\n]* main\] arguments\.py:\d+ - --tokenizer-model not set")
+RESUME = re.compile(r"aees-resume start_rollout=(\d+)")     # scripts/run.sh, before each (re)start of a GRPO run
 
 
 def parse(text: str, first_step: int = 1) -> dict[int, dict]:
-    """step (1-based, from first_step) -> {metric: value}, from Miles' rollout and train lines."""
+    """step (1-based, from first_step) -> {metric: value}, from Miles' rollout and train lines. At a resume marker,
+    the steps the resumed process redoes (rollout id >= start_rollout) are dropped: their earlier metrics came from an
+    attempt that a preemption cut off before its checkpoint."""
     steps: dict[int, dict] = {}
-    for kind, k, body in LINE.findall(text):
+    for m in re.finditer(f"{LINE.pattern}|{RESUME.pattern}", text):
+        if m.group(4) is not None:
+            start = first_step + int(m.group(4))
+            steps = {k: v for k, v in steps.items() if k < start}
+            continue
+        kind, k, body = m.group(1), m.group(2), m.group(3)
         try:
             metrics = ast.literal_eval(body)
         except (ValueError, SyntaxError):
@@ -200,7 +208,7 @@ class Aux:
     def refresh(self) -> None:
         cmd = ["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=10", "-x", self.host,
                f"grep -E '(log_utils|perf).py:[0-9]+ - (rollout|step|perf) [0-9]+: \\{{|main\\] arguments.py:[0-9]+ - "
-               f"--tokenizer-model not set' {self.log} || true"]
+               f"--tokenizer-model not set|aees-resume start_rollout=' {self.log} || true"]
         r = subprocess.run(cmd, capture_output=True, text=True, timeout=120)
         if r.returncode != 0:
             self.error = r.stderr.strip()[-300:]

@@ -35,22 +35,23 @@ OPTIM_ARGS=(
   --clip-grad 0                                            # off (§3d); the grad norm is still logged
 )
 SAVE_ARGS=(
-  --save "$SAVE_DIR" --save-interval "${SAVE_INTERVAL:-10}"   # adapter + optimizer state every 10 steps (Phase 3)
+  --save "$SAVE_DIR" --save-interval "${SAVE_INTERVAL:-1}"    # adapter + optimizer state every step: a preemption
+                                                              #   loses at most one step (cost_roi.md E4)
 )
+# Continue a run from a saved iteration: adapter, Adam, scheduler and step count (Miles restore_lora_adapter).
+# NUM_ROLLOUT stays the total, so the run goes on from the saved step. common.sh drops --no-load-optim for it.
+# scripts/run.sh sets it to the newest sealed checkpoint in SAVE_DIR (RESUME_FROM=auto, the default).
+RESUME_FROM=${RESUME_FROM:-}                               # e.g. /root/ckpt/grpo10h_1026_1924/iter_0000007/adapter
 # Optional warm start from an SFT adapter (D15): its weights only. The SFT folder also holds SFT's step
 # count, which Miles would restore and then skip that many GRPO steps; copying the weights avoids that.
+# A resumed run already carries the warm start in its checkpoint, so INIT_ADAPTER only applies to a fresh start.
 INIT_ADAPTER=${INIT_ADAPTER:-}                             # e.g. /root/ckpt/sft_smoke1/iter_0000007/adapter
-if [ -n "$INIT_ADAPTER" ]; then
+if [ -n "$RESUME_FROM" ]; then
+  GRPO_ARGS+=(--lora-adapter-path "$RESUME_FROM")
+elif [ -n "$INIT_ADAPTER" ]; then
   mkdir -p "$SAVE_DIR/init_adapter"
   cp "$INIT_ADAPTER"/adapter_config.json "$INIT_ADAPTER"/adapter_megatron_rank*.pt "$SAVE_DIR/init_adapter/"
   GRPO_ARGS+=(--lora-adapter-path "$SAVE_DIR/init_adapter")   # same LoRA shape: both use common.sh
-fi
-# Continue a run from a saved iteration: adapter, Adam, scheduler and step count (Miles restore_lora_adapter).
-# NUM_ROLLOUT stays the total, so the run goes on from the saved step. common.sh drops --no-load-optim for it.
-RESUME_FROM=${RESUME_FROM:-}                               # e.g. /root/ckpt/grpo10h_1026_1924/iter_0000007/adapter
-if [ -n "$RESUME_FROM" ]; then
-  [ -z "$INIT_ADAPTER" ] || { echo "set RESUME_FROM or INIT_ADAPTER, not both"; exit 2; }
-  GRPO_ARGS+=(--lora-adapter-path "$RESUME_FROM")
 fi
 SGLANG_MEM=${SGLANG_MEM:-0.85}                   # GPU share for SGLang weights + KV pool; Phase 2 tunes it
 SGLANG_SERVER=(                                  # SGLang's own flags; Miles takes each as --sglang-<flag>, test T2 as is
@@ -60,11 +61,18 @@ SGLANG_SERVER=(                                  # SGLang's own flags; Miles tak
   ${SGLANG_EXTRA:-}                               # set from integration test T2 (integration_tests.md)
 )
 SGLANG_ARGS=(--rollout-num-gpus 1 --rollout-num-gpus-per-engine 1 "${SGLANG_SERVER[@]/#--/--sglang-}")
+# Rollout journal (grpo/journal.py): finished trials are kept per step, so a step resumed after a preemption reruns
+# only the unfinished ones. JOURNAL=0: Miles' own functions, as before.
+if [ "${JOURNAL:-1}" = 1 ]; then
+  GENERATE_FN=grpo.journal_rollout.generate ROLLOUT_FN=grpo.journal_rollout.RolloutFn   # wrap the two below
+else
+  GENERATE_FN=miles.rollout.generate_hub.agentic_tool_call.generate ROLLOUT_FN=generate.RolloutFn
+fi
 AGENT_ARGS=(
-  --custom-generate-function-path miles.rollout.generate_hub.agentic_tool_call.generate   # agent loop, TITO
+  --custom-generate-function-path "$GENERATE_FN"           # agent loop, TITO (agentic_tool_call.generate)
   --custom-agent-function-path swe_agent_function.run      # POSTs each trial to $AGENT_SERVER_URL/run
   --custom-rm-path generate.reward_func                    # reward = the verifier's, from the agent server
-  --rollout-function-path generate.RolloutFn               # Miles' rollout + agent timing metrics
+  --rollout-function-path "$ROLLOUT_FN"                    # Miles' rollout + agent timing metrics (generate.RolloutFn)
   --dynamic-sampling-filter-path miles.rollout.filter_hub.dynamic_sampling_filters.check_no_aborted
   --resubmit-dropped-groups 3                              # a dropped group reruns its own task (resubmit_group.patch)
   --custom-reward-post-process-path grpo.infra_filter.post_process_rewards   # infra out per attempt (§8 item 6)
