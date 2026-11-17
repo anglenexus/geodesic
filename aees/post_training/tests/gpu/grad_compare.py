@@ -115,7 +115,7 @@ def main() -> None:
         init_err = max((rel(w, ref[n][1]) for n, (g, w, _) in got.items() if w is not None), default=0.0)
         print(f"  starting weights vs reference: max rel diff {init_err:.2e}")
         rows, comp = [], defaultdict(list)
-        num = den = 0.0
+        num = den = dot = gsq = 0.0
         for n, (g, w, _) in got.items():
             if g is None:
                 continue
@@ -126,14 +126,17 @@ def main() -> None:
             err = rel(g, gr)
             num += float((g - gr).pow(2).sum())
             den += float(gr.pow(2).sum())
+            dot += float((g * gr).sum())
+            gsq += float(g.pow(2).sum())
             rows.append((err, cos, ratio, n))
             comp[component(n)].append((err, cos, ratio))
-        print(f"  whole gradient (aligned tensors): rel error {(num / den) ** 0.5:.3e}")
-        print(f"  {'component':<72} {'n':>3} {'cos min':>9} {'ratio med':>9} {'ratio min':>9} {'ratio max':>9} "
+        print(f"  whole gradient (aligned tensors): rel error {(num / den) ** 0.5:.3e}  "
+              f"cosine {dot / max((gsq * den) ** 0.5, 1e-30):.6f}")
+        print(f"  {'component':<72} {'n':>3} {'cos min':>9} {'cos med':>9} {'ratio med':>9} {'ratio min':>9} {'ratio max':>9} "
               f"{'err med':>9} {'err max':>9}")
         for c, v in sorted(comp.items()):
             errs, coss, ratios = zip(*v)
-            print(f"  {c[-72:]:<72} {len(v):>3} {min(coss):>9.6f} {statistics.median(ratios):>9.5f} "
+            print(f"  {c[-72:]:<72} {len(v):>3} {min(coss):>9.6f} {statistics.median(coss):>9.6f} {statistics.median(ratios):>9.5f} "
                   f"{min(ratios):>9.5f} {max(ratios):>9.5f} {statistics.median(errs):>9.2e} {max(errs):>9.2e}")
         print("  worst tensors:")
         for err, cos, ratio, n in sorted(rows, reverse=True)[:8]:
