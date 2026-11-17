@@ -67,6 +67,9 @@
   .dot.todo { background:transparent; border:1px solid var(--axis); width:8px; height:8px; }
   input.filter { font:inherit; font-size:12px; padding:2px 8px; border-radius:6px; border:1px solid var(--axis);
                  background:var(--surface); color:var(--fg); width:min(220px, 100%); }
+.tabs{display:flex;gap:4px;flex-wrap:wrap;margin-top:8px}
+.tabs a{padding:3px 10px;border:1px solid var(--axis);border-radius:6px;text-decoration:none;color:inherit;font-size:13px}
+.tabs a.on{background:var(--s1);color:#fff;border-color:var(--s1)}
 </style>
 </head>
 <body>
@@ -75,6 +78,7 @@
   <button id="liveBtn" hidden onclick="goLive()">Back to live</button>
   <label class="file">Open snapshot <input type="file" accept=".json,application/json" hidden
          onchange="openSnapshot(this.files[0])"></label></div>
+<div class="tabs" id="tabs" hidden></div>
 <div class="sub" id="status" style="margin-top:4px">loading…</div>
 <div class="legend" id="settings" style="margin-top:6px"></div>
 <div class="legend" style="margin-top:8px"><span><span class="key" style="background:var(--s1)"></span>this run (thinking on)</span>
@@ -156,10 +160,23 @@ function hover(node, title, rows) {                        // per-mark tooltip o
   node.onblur = hideTip;
 }
 
+let tabs = [];                                             // /tabs.json: this run first, then other trackers
+const currentTab = () => decodeURIComponent(location.hash.slice(1)) || tabs[0] || "";
+async function loadTabs() {
+  try { tabs = (await (await fetch("/tabs.json", {cache: "no-store"})).json()).tabs || []; } catch (e) { tabs = []; }
+  const bar = $("tabs");
+  bar.hidden = tabs.length < 2;
+  bar.replaceChildren(...tabs.map(t => { const a = el("a", {href: "#" + encodeURIComponent(t)}, t);
+    if (t === currentTab()) a.className = "on"; return a; }));
+}
+addEventListener("hashchange", () => { loadTabs(); poll(); });
 async function poll() {
   try {
-    const r = await fetch("/status.json", {cache: "no-store"});
-    render(await r.json(), false);
+    const t = currentTab(), q = t && t !== tabs[0] ? "?tab=" + encodeURIComponent(t) : "";
+    const s = await (await fetch("/status.json" + q, {cache: "no-store"})).json();
+    if (s.error) { $("status").textContent = s.error; return; }
+    render(s, false);
+    if (s.stale) $("status").textContent += ` · STALE (tracker not answering: ${s.stale})`;
   } catch (e) { $("status").textContent = "tracker not answering: " + e; }
 }
 function goLive() { $("liveBtn").hidden = true; poll(); clearInterval(timer); timer = setInterval(poll, 15000); }
@@ -581,7 +598,7 @@ function render(s, snap) {
 }
 addEventListener("resize", () => { if (last.s) { timeSplit(last.s); servingPanel(last.s); } });
 if (location.protocol === "file:") $("status").textContent = "open a saved status.json with “Open snapshot”";
-else goLive();
+else loadTabs().then(goLive);
 </script>
 </body>
 </html>

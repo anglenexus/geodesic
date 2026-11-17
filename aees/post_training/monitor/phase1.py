@@ -24,6 +24,9 @@ Sampled every 10 s by a background thread:
                                               histograms; every sample (with its derived tok/s, TTFT and ITL) is
                                               appended to $DATA/monitor/$RUN/serving.jsonl and read back at start
 Serves monitor/phase1.html, the snapshot at /status.json and a one-paragraph /summary.txt, on 127.0.0.1 only.
+Tabs (one page for several runs, never replacing an earlier one): --tab <name>=<url> adds another tracker (e.g. a
+GPU node's, through a tunnel) as a tab; /tabs.json lists them, this run first, and /status.json?tab=<name> proxies
+that tracker's snapshot, falling back to the last one it answered with (marked stale) when it doesn't answer.
 finish.sh keeps the last /status.json; the page opens it with "Open snapshot". Standard library only.
 """
 from __future__ import annotations
@@ -857,14 +860,53 @@ def summary_text(s: dict) -> str:
             f"{sv['up']}/{len(sv['engines'])} engines up.\n")
 
 
-def make_handler(tracker: Tracker):
-    """Routes: / -> monitor/phase1.html, /status.json -> a fresh snapshot, /summary.txt -> one paragraph of it."""
+class RemoteTabs:
+    """Other trackers shown as tabs: name -> URL, with the last snapshot each answered with."""
+
+    def __init__(self, tabs: dict[str, str], timeout: float = 10.0):
+        self.urls, self.timeout, self.last = dict(tabs), timeout, {}
+
+    def snapshot(self, name: str) -> dict | None:
+        if name not in self.urls:
+            return None
+        try:
+            with urllib.request.urlopen(self.urls[name].rstrip("/") + "/status.json", timeout=self.timeout) as r:
+                snap = json.loads(r.read())
+            self.last[name] = snap
+            return snap
+        except Exception as e:                         # not answering: the last good snapshot, marked stale
+            old = self.last.get(name)
+            return {**old, "stale": f"{type(e).__name__}: {e}"} if old else {"error": f"{name} not answering: {e}"}
+
+
+def parse_tabs(specs: list[str]) -> dict[str, str]:
+    tabs = {}
+    for spec in specs:
+        name, _, url = spec.partition("=")
+        if not name or not url.startswith("http"):
+            raise ValueError(f"--tab wants <name>=<http url>, got {spec!r}")
+        tabs[name] = url
+    return tabs
+
+
+def make_handler(tracker: Tracker, remote: RemoteTabs | None = None):
+    """Routes: / -> monitor/phase1.html, /status.json -> a fresh snapshot (?tab=<name>: another tracker's),
+    /tabs.json -> the tabs, this run first, /summary.txt -> one paragraph of this run's snapshot."""
+    remote = remote or RemoteTabs({})
 
     class Handler(BaseHTTPRequestHandler):
         def do_GET(self):
-            path = self.path.split("?")[0]
+            path, _, query = self.path.partition("?")
+            tab = dict(q.split("=", 1) for q in query.split("&") if "=" in q).get("tab", "")
             if path == "/":
                 body, kind = (HERE / "phase1.html").read_bytes(), "text/html; charset=utf-8"
+            elif path == "/tabs.json":
+                body, kind = json.dumps({"tabs": [tracker.run, *remote.urls]}).encode(), "application/json"
+            elif path == "/status.json" and tab and tab != tracker.run:
+                snap = remote.snapshot(tab)
+                if snap is None:
+                    return self.send_error(404)
+                body, kind = json.dumps(snap).encode(), "application/json"
             elif path == "/status.json":
                 body, kind = json.dumps(tracker.snapshot()).encode(), "application/json"
             elif path == "/summary.txt":
@@ -897,6 +939,8 @@ def main(argv=None):
                     help="per-task references; monitor/tb21_reference.json for all 89 TB 2.1 tasks")
     ap.add_argument("--settings-json", type=Path, help="run settings shown on the page "
                     "(default $DATA/monitor/$RUN/settings.json)")
+    ap.add_argument("--tab", action="append", default=[], metavar="NAME=URL",
+                    help="another tracker as a tab, e.g. a GPU node's through a tunnel (repeatable)")
     args = ap.parse_args(argv)
     if not args.run:
         ap.error("set --run or RUN")
@@ -905,7 +949,8 @@ def main(argv=None):
     threading.Thread(target=live.loop, daemon=True).start()
     tracker = Tracker(args.run, args.data, live, args.planned, args.reference, args.settings_json)
     print(f"phase 1 tracker for {args.run}: http://127.0.0.1:{args.port}", flush=True)
-    ThreadingHTTPServer(("127.0.0.1", args.port), make_handler(tracker)).serve_forever()
+    remote = RemoteTabs(parse_tabs(args.tab))
+    ThreadingHTTPServer(("127.0.0.1", args.port), make_handler(tracker, remote)).serve_forever()
 
 
 if __name__ == "__main__":
