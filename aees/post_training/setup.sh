@@ -153,11 +153,13 @@ done
 fi
 
 if want 10; then
-echo "== 10 auxiliary reward: the Q-function's PEFT adapter (the teacher, swapped into the policy's LoRA)"
-Q_ADAPTER=${Q_ADAPTER:-s3://aees-grpo-backups-611728564241/qfunc/qfunc_1030_1950/final/adapter}
-aws s3 sync "$Q_ADAPTER/" "$DATA/models/qfunc_adapter_peft/" --only-show-errors
+echo "== 10 the Q-function's PEFT adapter: aux-reward teacher (AUX=1) or the policy's start (INIT_ADAPTER)"
+# Thinking-on Q-function (reward PLAN §13.7); the thinking-off one was qfunc/qfunc_1030_1950 (Q_TEACHER=qfunc_adapter).
+Q_ADAPTER=${Q_ADAPTER:-s3://aees-grpo-backups-611728564241/qfunc/qfunc_h1115/final/adapter}
+Q_NAME=${Q_TEACHER:-qfunc_h1115}
+aws s3 sync "$Q_ADAPTER/" "$DATA/models/${Q_NAME}_peft/" --only-show-errors
 sudo docker run --rm -v "$DATA/models:/root/models" -v "$HERE:/root/post_training" "$MILES_IMAGE" \
-  python3 /root/post_training/grpo/q_adapter.py /root/models/qfunc_adapter_peft "/root/models/${Q_TEACHER:-qfunc_adapter}"   # Miles' key layout
+  python3 /root/post_training/grpo/q_adapter.py "/root/models/${Q_NAME}_peft" "/root/models/$Q_NAME"   # Miles' key layout
 fi
 
 cat <<NEXT

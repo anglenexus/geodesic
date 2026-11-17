@@ -4,6 +4,7 @@ tests/gpu/aux_q_e2e.sh. Also configs/grpo.sh's AUX switch."""
 import os
 import re
 import subprocess
+import threading
 from argparse import Namespace
 from pathlib import Path
 
@@ -38,7 +39,8 @@ aux_q = type(os)("aux_q")
 exec(new_file("miles/backends/megatron_utils/aux_q.py"), aux_q.__dict__)
 ns = {"Namespace": Namespace, "torch": torch, "RolloutBatch": dict}
 exec(added_function("miles/backends/training_utils/loss/hub/opd.py", "apply_opd_exact_to_advantages"), ns)
-apply_exact = ns["apply_opd_exact_to_advantages"]
+exec(added_function("miles/backends/training_utils/loss/hub/opd.py", "aux_reply_mask"), ns)
+apply_exact, reply_mask = ns["apply_opd_exact_to_advantages"], ns["aux_reply_mask"]
 
 
 def test_patch_touches_only_the_expected_files_and_keeps_the_default():
@@ -110,6 +112,96 @@ def test_chunking_and_empty(chunk):
     assert aux_q.aq_rows(z_pi[:0], h_q[:0], w, x[:0]).shape == (0,)
 
 
+# --- tensor parallel: vocabulary split over ranks, reductions over the group (an all-reduce stand-in per thread) ---
+
+class FakeGroup:
+    """All-reduce across `n` threads, one per rank: every rank waits for all, then gets the sum or the max."""
+
+    def __init__(self, n):
+        self.n, self.barrier, self.slots = n, threading.Barrier(n), [None] * n
+
+    def reduce_for(self, rank):
+        def reduce(t, op):
+            self.slots[rank] = t.clone()
+            self.barrier.wait()
+            stacked = torch.stack(self.slots)
+            out = stacked.amax(0) if op == "max" else stacked.sum(0)
+            self.barrier.wait()
+            return out
+        return reduce
+
+
+def sharded(z_pi, h_q, w, x, tp, **kw):
+    """aq_rows on `tp` vocabulary slices in parallel threads; every rank's result (they must agree)."""
+    group, results, width = FakeGroup(tp), [None] * tp, w.shape[0] // tp
+
+    def run(r):
+        sl = slice(r * width, (r + 1) * width)
+        results[r] = aux_q.aq_rows(z_pi[:, sl], h_q, w[sl], x, vocab_start=r * width, reduce=group.reduce_for(r), **kw)
+    threads = [threading.Thread(target=run, args=(r,)) for r in range(tp)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+    return results
+
+
+@pytest.mark.parametrize("tp", [2, 4])
+def test_tensor_parallel_slices_give_the_unsplit_result(tp):
+    z_pi, h_q, w, x = setup(n=7, vocab=12)
+    want = aux_q.aq_rows(z_pi, h_q, w, x, temperature=0.7, chunk=3)
+    for got in sharded(z_pi, h_q, w, x, tp, temperature=0.7, chunk=3):
+        torch.testing.assert_close(got, want, rtol=1e-5, atol=1e-5)
+
+
+def test_tensor_parallel_drops_padding_even_a_slice_of_only_padding():
+    """True vocab 11 padded to 16 over 4 ranks: rank 2 holds 3 real entries, rank 3 none."""
+    z_pi, h_q, w, x = setup()
+    pad_pi, pad_w = torch.cat([z_pi, torch.randn(6, 5)], 1), torch.cat([w, torch.randn(5, 5)], 0)
+    want = aux_q.aq_rows(z_pi, h_q, w, x)
+    for got in sharded(pad_pi, h_q, pad_w, x, 4, vocab=11):
+        torch.testing.assert_close(got, want, rtol=1e-5, atol=1e-5)
+
+
+# --- --opd-aux-reply-only: A^Q on reply tokens, not on the thinking before each turn's </think> ---
+
+END = 99
+
+
+def test_reply_mask_marks_tokens_after_each_turns_first_think_end():
+    # turn 1: thinking, </think>, reply (a later 99 in the reply stays reply); observation (its 99 doesn't count);
+    # turn 2: thinking, </think>, reply; observation; turn 3: cut at the token cap, no </think>: all thinking
+    tokens = torch.tensor([1, 2, END, 3, END, 4, 5, END, 6, 7, END, 8, 9, 10, 11])
+    mask = torch.tensor([1, 1, 1, 1, 1, 1, 0, 0, 0, 1, 1, 1, 0, 1, 1])
+    want = torch.tensor([0, 0, 0, 1, 1, 1, 0, 0, 0, 0, 0, 1, 0, 0, 0], dtype=torch.float32)
+    assert torch.equal(reply_mask(tokens, mask, END), want)
+    assert torch.equal(reply_mask(tokens[:0], mask[:0], END), torch.zeros(0))
+    with pytest.raises(ValueError, match="loss mask"):
+        reply_mask(tokens, mask[:-1], END)
+
+
+def test_reply_only_adds_aq_on_reply_tokens_only():
+    response = [1, END, 3, 4, 5, 6, END, 8]
+    loss_mask = [1, 1, 1, 0, 1, 1, 1, 1]
+    aq = torch.arange(1.0, 9.0)
+    data = {"aux_q": [aq], "teacher_log_probs": [torch.zeros(8)], "tokens": [[7, 7, 7] + response],
+            "loss_masks": [torch.tensor(loss_mask)]}
+    adv = [torch.zeros(8)]
+    apply_exact(Namespace(opd_kl_coef=2.0, opd_aux_reply_only=True, opd_think_end_token_id=END), data, adv,
+                [torch.zeros(8)])
+    torch.testing.assert_close(adv[0], 2.0 * aq * torch.tensor([0, 0, 1, 0, 0, 0, 0, 1.0]))
+
+
+def test_the_think_end_id_is_the_tokenizers():
+    from transformers import AutoTokenizer
+    try:
+        tok = AutoTokenizer.from_pretrained("Qwen/Qwen3.6-27B", local_files_only=True)
+    except OSError:
+        pytest.skip("Qwen3.6-27B tokenizer not in the local cache")
+    assert tok.convert_tokens_to_ids("</think>") == 248069
+    assert re.search(r'THINK_END_ID:-248069', (ROOT / "configs" / "grpo.sh").read_text())
+
+
 # --- aux_q.AuxQ: teacher pass saves hidden states per micro-batch, policy pass reads them in order ---
 
 class Chunk(torch.nn.Module):
@@ -144,7 +236,7 @@ def test_teacher_then_policy_pass_pair_micro_batches(tmp_path, monkeypatch):
         torch.testing.assert_close(out["aux_hidden"], h_teacher)          # the same micro-batch's teacher states
         assert out["aux_weight"] is policy[0].output_layer.weight
     aux.end()
-    assert not (tmp_path / "aux").exists()                                 # cleaned after the policy pass
+    assert not (tmp_path / "aux" / "rank0").exists()                       # cleaned after the policy pass
 
 
 class TiedChunk(torch.nn.Module):
@@ -196,6 +288,59 @@ def test_mismatched_passes_fail_loudly(tmp_path, monkeypatch):
     aux.after_forward(policy[0](torch.randn(5, 4)))
     with pytest.raises(AssertionError, match="ran 1 micro-batches, teacher pass 2"):
         aux.end()
+
+
+class SPHead(torch.nn.Module):
+    """Sequence parallel stand-in: called with this rank's slice of the sequence (what the pre-hook sees); returns
+    logits for the whole sequence, as Megatron's output layer does after its all-gather."""
+
+    def __init__(self):
+        super().__init__()
+        self.weight = torch.nn.Parameter(torch.randn(9, 4, generator=torch.Generator().manual_seed(3)))
+
+    def forward(self, h_local, full):
+        return full @ self.weight.T
+
+
+class SPChunk(torch.nn.Module):
+    def __init__(self, seed):
+        super().__init__()
+        self.body = torch.nn.Linear(4, 4)
+        with torch.no_grad():
+            self.body.weight.copy_(torch.randn(4, 4, generator=torch.Generator().manual_seed(seed)))
+        self.output_layer = SPHead()
+
+    def forward(self, x):                       # rank 0 of 2: the first half of the sequence
+        h = self.body(x)[:, None]
+        return self.output_layer(h[: h.shape[0] // 2], full=h).transpose(0, 1)
+
+
+def test_sequence_parallel_saves_this_ranks_slice_and_gathers_it_for_the_policy_pass(tmp_path, monkeypatch):
+    monkeypatch.setenv("MILES_AUX_Q_DIR", str(tmp_path / "aux"))
+    monkeypatch.setitem(aux_q.__dict__, "_tp", lambda: (2, 0, "tp-group"))
+    teacher, b = [SPChunk(1)], torch.randn(6, 4)
+    full_teacher = teacher[0].body(b)[None]                                  # [1, 6, 4]
+    gathered = []
+
+    def fake_gather(h, size, group):                                         # the other rank holds the second half
+        assert (size, group) == (2, "tp-group") and torch.equal(h, full_teacher[:, :3])
+        gathered.append(h)
+        return full_teacher
+
+    monkeypatch.setitem(aux_q.__dict__, "gather_sequence", fake_gather)
+    args = Namespace(opd_baseline="exact", sequence_parallel=True)
+    aux = aux_q.begin(args, teacher, "teacher_")
+    assert aux.after_forward(teacher[0](b)) == {}
+    aux.end()
+    assert torch.load(tmp_path / "aux" / "rank0" / "0.pt").shape == (1, 3, 4)   # the slice, not the whole sequence
+    policy = [SPChunk(2)]
+    aux = aux_q.begin(args, policy, "")
+    out = aux.after_forward(policy[0](b))
+    aux.end()
+    assert len(gathered) == 1 and torch.equal(out["aux_hidden"], full_teacher)
+    with pytest.raises(AssertionError):                                      # without sequence parallel: wrong rows
+        aux = aux_q.begin(Namespace(opd_baseline="exact"), teacher, "teacher_")
+        aux.after_forward(teacher[0](b))
 
 
 def test_begin_is_off_unless_exact_and_for_other_passes(tmp_path, monkeypatch):
@@ -262,6 +407,14 @@ def test_aux_switch_adds_the_teacher_args_and_default_is_unchanged():
             "--opd-kl-coef", "0.25", "--opd-baseline", "exact"]
     i = aux.index("--use-opd")
     assert aux[i:i + len(want)] == want and aux[:i] + aux[i + len(want):] == base     # inserted, nothing else changed
+
+
+def test_reply_only_switch_adds_the_flag_and_the_think_end_id():
+    aux = grpo_args(AUX="1", AUX_BETA="0.25")
+    reply = grpo_args(AUX="1", AUX_BETA="0.25", AUX_REPLY_ONLY="1")
+    i = reply.index("--opd-aux-reply-only")
+    assert reply[i:i + 3] == ["--opd-aux-reply-only", "--opd-think-end-token-id", "248069"]
+    assert reply[:i] + reply[i + 3:] == aux
 
 
 def test_aux_without_beta_fails():
