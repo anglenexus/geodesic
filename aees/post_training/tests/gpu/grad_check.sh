@@ -26,7 +26,9 @@ INIT=${INIT:-/root/models/qfunc_h1115}   # the same starting adapter everywhere 
 ALL="ref:1:1:1:4096 tp4:4:4:1:4096 tp4_dp2:8:4:1:4096 tp4_cp2:8:4:2:2048 tp4_cp2_packed:8:4:2:8192 tp1_cp2:2:1:2:2048
      ref_packed:1:1:1:8192 tp4_packed:4:4:1:8192 tp4_dp2_packed:8:4:1:8192 tp4_cp2_prod:8:4:2:65536"
      # ref_packed, tp4_packed: the same layouts packed (noise floor); tp4_cp2_prod: the production cap, one pass
+ALL=${CASE_SPECS:-$ALL}                              # e.g. "ref:1:1:1:16384 cp2:8:4:2:8192" (one packed pass each)
 CASES=${CASES:-ref tp4 tp4_dp2 tp4_cp2 tp4_cp2_packed tp1_cp2}
+NS=${NS:-8}                                          # trajectories in the one GRPO group (= the global batch)
 LENGTHS=2200,2600,3000,3400,3800,2400,3200,3600
 REWARDS=1,0,1,0,1,0,1,0
 
@@ -55,7 +57,7 @@ for c in $ALL; do
   if [ -f "$W/save/grad_dump/rank0.pt" ]; then echo "GRAD_CASE $name: done before, skipped"; continue; fi
   sudo rm -rf "$W"; mkdir -p "$W"                         # the container writes as root
   start=$(date +%s)
-  GPUS=$gpus TP=$tp CP=$cp MAX_TOKENS_PER_GPU=$mt NUM_ROLLOUT=1 ROLLOUT_BATCH=1 N_SAMPLES=8 GLOBAL_BATCH=8 \
+  GPUS=$gpus TP=$tp CP=$cp MAX_TOKENS_PER_GPU=$mt NUM_ROLLOUT=1 ROLLOUT_BATCH=1 N_SAMPLES=$NS GLOBAL_BATCH=$NS \
     SAVE_INTERVAL=1000 INIT_ADAPTER=$INIT PROMPT_DATA=$CROOT/prompts.jsonl \
     SAVE_DIR=$CROOT/$name/save \
     MILES_EXTRA="--debug-train-only --load-debug-rollout-data $CROOT/rollout_{rollout_id}.pt \
