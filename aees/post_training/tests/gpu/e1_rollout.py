@@ -48,16 +48,22 @@ def main() -> None:
     p.add_argument("out", type=Path)
     p.add_argument("--vocab", type=int, default=248320)
     p.add_argument("--seed", type=int, default=0)
+    p.add_argument("--lengths", help="comma-separated trajectory lengths instead of the 160 drawn ones (grad_check.sh)")
+    p.add_argument("--rewards", help="comma-separated rewards, one per trajectory (with --lengths)")
     a = p.parse_args()
     from miles.utils.types import Sample
 
     rng = random.Random(a.seed)
-    lengths = [rng.choice(LENGTHS) for _ in range(160)]
-    lengths[0] = 65536                                                  # the longest a trajectory can be
+    if a.lengths:
+        lengths = [int(x) for x in a.lengths.split(",")]
+    else:
+        lengths = [rng.choice(LENGTHS) for _ in range(160)]
+        lengths[0] = 65536                                              # the longest a trajectory can be
+    rewards = [float(x) for x in a.rewards.split(",")] if a.rewards else None
     samples = []
     for i, total in enumerate(lengths):
         prompt, response, mask = trajectory(total, rng, a.vocab)
-        reward = float(rng.random() < 0.46)                             # Qwen's pass rate on these tasks
+        reward = rewards[i] if rewards else float(rng.random() < 0.46)  # Qwen's pass rate on these tasks
         s = Sample(group_index=i // 8, index=i, prompt="x", tokens=prompt + response, response_length=len(response),
                    reward=reward, loss_mask=mask, rollout_log_probs=[-0.3] * len(response),
                    status=Sample.Status.COMPLETED,
