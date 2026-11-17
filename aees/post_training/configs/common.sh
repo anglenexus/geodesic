@@ -22,15 +22,16 @@ LORA_ARGS=(
   --lora-base-cpu-backup                         # base weights stay in host RAM between phases (§1)
 )
 PERF_ARGS=(
-  --tensor-model-parallel-size 1 --pipeline-model-parallel-size 1 --context-parallel-size 1   # one GPU
-  --use-dynamic-batch-size --max-tokens-per-gpu "$MAX_LEN"   # packing, at most 48k tokens per pass (§2)
+  --tensor-model-parallel-size "${TP:-1}" --pipeline-model-parallel-size 1 --context-parallel-size 1   # TP1: one GPU
+  --use-dynamic-batch-size --max-tokens-per-gpu "$MAX_LEN"   # packing, at most MAX_LEN tokens per pass (§2)
   --recompute-granularity full --recompute-method uniform --recompute-num-layers 1   # keep only layer inputs (§1)
   --log-probs-backend fused                      # log-probs without extra fp32 copies of the 24 GB logits
   --attention-backend flash --attention-softmax-in-fp32 --accumulate-allreduce-grads-in-fp32
   --attention-dropout 0.0 --hidden-dropout 0.0
   --calculate-per-token-loss                     # token mean (§3b)
 )
+[ "${TP:-1}" = 1 ] || PERF_ARGS+=(--sequence-parallel)   # with TP: layer inputs split by sequence too
 CLUSTER_ARGS=(
-  --colocate                                     # required by native LoRA: trainer and SGLang share the GPU
-  --actor-num-nodes 1 --actor-num-gpus-per-node 1 --num-gpus-per-node 1
+  --colocate                                     # required by native LoRA: trainer and SGLang share the GPU(s)
+  --actor-num-nodes 1 --actor-num-gpus-per-node "${GPUS:-1}" --num-gpus-per-node "${GPUS:-1}"
 )
