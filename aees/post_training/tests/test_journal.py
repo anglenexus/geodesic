@@ -289,3 +289,35 @@ def test_miles_glue_journals_a_rollout_and_resumes_it(tmp_path, monkeypatch):
     calls["stop_after"] = None
     out = asyncio.run(jr.RolloutFn(args)._call_train(types.SimpleNamespace(rollout_id=3)))
     assert agent.calls == list(range(6, 16)) and len(out) == 16
+
+
+def test_the_wrapper_passes_the_inner_generate_functions_flags_to_miles(monkeypatch):
+    """Miles registers a generate function's flags via its add_arguments; without it --custom-agent-function-path and
+    --max-seq-len are rejected (node 1, 2026-11-16)."""
+    import argparse
+    import importlib
+    import sys
+    import types
+
+    def inner():
+        pass
+    inner.add_arguments = lambda p: (p.add_argument("--custom-agent-function-path"), p.add_argument("--max-seq-len"))
+    fakes = {
+        "generate": types.SimpleNamespace(RolloutFn=object),
+        "miles": types.ModuleType("miles"), "miles.rollout": types.ModuleType("miles.rollout"),
+        "miles.rollout.base_types": types.SimpleNamespace(GenerateFnOutput=Out),
+        "miles.rollout.inference_rollout": types.ModuleType("miles.rollout.inference_rollout"),
+        "miles.rollout.inference_rollout.compatibility": types.SimpleNamespace(load_generate_function=lambda path: inner),
+        "miles.utils": types.ModuleType("miles.utils"),
+        "miles.utils.types": types.SimpleNamespace(Sample=Sample),
+        "fake_agentic": types.SimpleNamespace(generate=inner),
+    }
+    for name, mod in fakes.items():
+        monkeypatch.setitem(sys.modules, name, mod)
+    monkeypatch.setenv("JOURNAL_INNER_GENERATE", "fake_agentic.generate")
+    monkeypatch.delitem(sys.modules, "grpo.journal_rollout", raising=False)
+    jr = importlib.import_module("grpo.journal_rollout")
+    parser = argparse.ArgumentParser()
+    jr.generate.add_arguments(parser)
+    a = parser.parse_args(["--custom-agent-function-path", "swe_agent_function.run", "--max-seq-len", "65536"])
+    assert a.max_seq_len == "65536"

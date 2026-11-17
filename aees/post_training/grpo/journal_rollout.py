@@ -8,6 +8,7 @@ seals checkpoint k-1 (run_state.seal), whose contents name the weights rollout k
 rollouts that are trained and saved. Runs inside the Miles container (PYTHONPATH has /root/post_training and the
 Harbor example directory).
 """
+import importlib
 import logging
 import os
 from pathlib import Path
@@ -31,6 +32,18 @@ async def generate(input):
         _inner = load_generate_function(INNER)
     return await journal.journaled_generate(input, inner=_inner, to_dict=Sample.to_dict, from_dict=Sample.from_dict,
                                             wrap=GenerateFnOutput)
+
+
+def _add_arguments(parser):
+    """Miles registers a generate function's own flags (agentic_tool_call: --custom-agent-function-path,
+    --max-seq-len, ...) through its add_arguments; the wrapper must pass them through or Miles rejects them."""
+    module, _, name = INNER.rpartition(".")
+    inner = getattr(importlib.import_module(module), name)
+    if callable(getattr(inner, "add_arguments", None)):
+        inner.add_arguments(parser)
+
+
+generate.add_arguments = _add_arguments
 
 
 def init_descriptor(save_dir: Path) -> str:
