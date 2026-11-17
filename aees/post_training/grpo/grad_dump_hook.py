@@ -1,7 +1,7 @@
 """Gradient check across parallel layouts (tests/gpu/grad_check.sh): a Miles before-train-step hook that saves, on the
 first step only, every rank's LoRA gradient exactly as the optimizer gets it, plus the adapter weights it was taken at.
 
-    --custom-megatron-before-train-step-hook-path tests.gpu.grad_dump_hook.before_train_step
+    --custom-megatron-before-train-step-hook-path grpo.grad_dump_hook.before_train_step
 
 It wraps the step's finalize_model_grads (Miles' LoRA TP sum, then Megatron's DP x CP reduction, the TP all-reduce of
 sequence-parallel params and the division by the global token count) and calls it with force_all_reduce=True, so

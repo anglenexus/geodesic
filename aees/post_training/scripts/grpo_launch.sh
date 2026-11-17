@@ -25,28 +25,31 @@ HOST_SAVE=$DATA/ckpt/$RUN
 export SAVE_DIR=/root/ckpt/$RUN DEST=${DEST:-s3://aees-grpo-backups-611728564241}
 mkdir -p "$HOST_SAVE" "$DATA/monitor/$RUN"
 up() { tmux has-session -t "$1" 2>/dev/null; }
+# Every session reloads the run's settings: a tmux server keeps the environment it started with, so a relaunch
+# would otherwise run with the first launch's values.
+ENV_LOAD="set -a; source $RUN_ENV; set +a; export SAVE_DIR=$SAVE_DIR DEST=$DEST;"
 # Docker doesn't come back by itself after a preemption reboot on the Nebius image; the task containers need it.
 systemctl is-active --quiet docker || sudo systemctl start docker
 
 if up train; then echo "train is already running"; exit 0; fi
 if [ -f "$HOST_SAVE/train.exit" ] && [ "$(cat "$HOST_SAVE/train.exit")" = 0 ]; then
   echo "train already finished (exit 0)"
-  up finish || tmux new -d -s finish "cd $HERE && RUN=$RUN DEST=$DEST bash scripts/finish.sh 2>&1 | tee -a $DATA/monitor/$RUN/finish.log"
+  up finish || tmux new -d -s finish "$ENV_LOAD cd $HERE && RUN=$RUN DEST=$DEST bash scripts/finish.sh 2>&1 | tee -a $DATA/monitor/$RUN/finish.log"
   exit 0
 fi
 
 if [ -n "${SERVICES:-}" ] && ! up services; then
   # Trials of the interrupted step died with the node; their containers would hold slots and memory.
   sudo docker ps -q --filter "label=${CONTAINER_LABEL:-com.docker.compose.project}" | xargs -r sudo docker rm -f > /dev/null || true
-  tmux new -d -s services "cd $HERE && $SERVICES 2>&1 | tee -a $DATA/monitor/$RUN/services.log"
+  tmux new -d -s services "$ENV_LOAD cd $HERE && $SERVICES 2>&1 | tee -a $DATA/monitor/$RUN/services.log"
   sleep "${SERVICES_SETTLE_SEC:-30}"
 fi
-up ckptsync || tmux new -d -s ckptsync "cd $HERE && python3 scripts/ckpt_sync.py --save-dir $HOST_SAVE --dest $DEST \
+up ckptsync || tmux new -d -s ckptsync "$ENV_LOAD cd $HERE && python3 scripts/ckpt_sync.py --save-dir $HOST_SAVE --dest $DEST \
   --run $RUN ${ACTOR_WORLD_SIZE:+--world-size $ACTOR_WORLD_SIZE} 2>&1 | tee -a $DATA/monitor/$RUN/ckpt_sync.log"
 
 rm -f "$HOST_SAVE/train.exit"
-tmux new -d -s train "cd $HERE && RESUME_FROM=auto bash scripts/run.sh grpo 2>&1 | tee -a $DATA/monitor/$RUN/train.log; echo \${PIPESTATUS[0]} > $HOST_SAVE/train.exit"
-up finish || tmux new -d -s finish "cd $HERE && while tmux has-session -t train 2>/dev/null; do sleep 60; done; \
+tmux new -d -s train "$ENV_LOAD cd $HERE && RESUME_FROM=auto bash scripts/run.sh grpo 2>&1 | tee -a $DATA/monitor/$RUN/train.log; echo \${PIPESTATUS[0]} > $HOST_SAVE/train.exit"
+up finish || tmux new -d -s finish "$ENV_LOAD cd $HERE && while tmux has-session -t train 2>/dev/null; do sleep 60; done; \
   if [ \"\$(cat $HOST_SAVE/train.exit 2>/dev/null)\" = 0 ]; then RUN=$RUN DEST=$DEST bash scripts/finish.sh; \
   else echo \"train exited \$(cat $HOST_SAVE/train.exit 2>/dev/null || echo '?'): no backup/teardown; the watcher decides\"; fi \
   2>&1 | tee -a $DATA/monitor/$RUN/finish.log"

@@ -1,4 +1,4 @@
-"""Compare each layout's LoRA gradient with the one-GPU reference (tests/gpu/grad_check.sh, grad_dump_hook.py).
+"""Compare each layout's LoRA gradient with the one-GPU reference (tests/gpu/grad_check.sh, grpo/grad_dump_hook.py).
 
     python3 tests/gpu/grad_compare.py /root/ckpt/gradcheck --ref ref
 
