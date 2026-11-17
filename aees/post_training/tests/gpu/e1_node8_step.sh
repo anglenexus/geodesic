@@ -14,8 +14,11 @@ DATA=${DATA:-/data}
 RUN=${RUN:-e1_node8_$(date +%m%d_%H%M)}
 W=$DATA/ckpt/$RUN
 mkdir -p "$W"
-git -C "$DATA/src/miles" apply --check -R "$HERE/grpo/aux_reward.patch" 2>/dev/null \
-  || { git -C "$DATA/src/miles" checkout -- . && git -C "$DATA/src/miles" clean -fdq miles && git -C "$DATA/src/miles" apply "$HERE/grpo/aux_reward.patch"; }
+# The Miles patches setup.sh step 6 applies (aux reward + resubmit), reapplied only if either is missing.
+{ git -C "$DATA/src/miles" apply --check -R "$HERE/grpo/aux_reward.patch" && \
+  git -C "$DATA/src/miles" apply --check -R "$HERE/grpo/resubmit_group.patch"; } 2>/dev/null \
+  || { git -C "$DATA/src/miles" checkout -- . && git -C "$DATA/src/miles" clean -fdq miles tests \
+       && git -C "$DATA/src/miles" apply "$HERE/grpo/aux_reward.patch" "$HERE/grpo/resubmit_group.patch"; }
 
 export NUM_ROLLOUT=1 SAVE_INTERVAL=1                     # one step, and its checkpoint save is timed too
 EXTRA=""
