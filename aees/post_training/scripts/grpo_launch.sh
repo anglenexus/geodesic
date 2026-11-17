@@ -25,6 +25,8 @@ HOST_SAVE=$DATA/ckpt/$RUN
 export SAVE_DIR=/root/ckpt/$RUN DEST=${DEST:-s3://aees-grpo-backups-611728564241}
 mkdir -p "$HOST_SAVE" "$DATA/monitor/$RUN"
 up() { tmux has-session -t "$1" 2>/dev/null; }
+# Docker doesn't come back by itself after a preemption reboot on the Nebius image; the task containers need it.
+systemctl is-active --quiet docker || sudo systemctl start docker
 
 if up train; then echo "train is already running"; exit 0; fi
 if [ -f "$HOST_SAVE/train.exit" ] && [ "$(cat "$HOST_SAVE/train.exit")" = 0 ]; then
