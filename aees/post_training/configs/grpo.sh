@@ -5,7 +5,7 @@
 PROMPT_DATA=${PROMPT_DATA:-/root/post_training/data/grpo_train.jsonl}   # from grpo/split_tasks.py
 SAVE_DIR=${SAVE_DIR:?set SAVE_DIR to a new folder per run, e.g. /root/ckpt/grpo_pilot1}
 NUM_ROLLOUT=${NUM_ROLLOUT:-50}                  # steps; the Phase 3 pilot stops at 50 (§4)
-MAX_TURN_TOKENS=8192                            # output cap per model call (Harbor's default)
+MAX_TURN_TOKENS=${MAX_TURN_TOKENS:-8192}        # output cap per model call (Harbor's default; 16,384 in h100x8.sh)
 
 GRPO_ARGS=(
   --prompt-data "$PROMPT_DATA" --input-key prompt --metadata-key metadata   # rows: {"prompt", "metadata"}
@@ -16,7 +16,8 @@ GRPO_ARGS=(
   --max-seq-len "$MAX_LEN"                        # 48k per trajectory: Harbor ends the trial there and
                                                   #   the session server cuts the sample there (D10)
   --rollout-max-response-len "$MAX_TURN_TOKENS"
-  --apply-chat-template-kwargs '{"enable_thinking": false}'   # thinking off (D13); reaches the session server
+  --apply-chat-template-kwargs "${CHAT_TEMPLATE_KWARGS:-{\"enable_thinking\": false\}}"   # thinking off (D13) unless a
+                                                  #   node profile turns it on; reaches the session server
   --advantage-estimator grpo                      # (r - group mean) / (group std + 1e-6)
   --eps-clip 0.2 --loss-type policy_loss          # no --eps-clip-high (§3d)
   --kl-loss-coef 0 --kl-coef 0 --entropy-coef 0   # no extras (D7)
@@ -28,6 +29,9 @@ GRPO_ARGS=(
 if [ "${AUX:-0}" = 1 ]; then
   GRPO_ARGS+=(--use-opd --opd-type megatron --opd-teacher-lora-path "/root/models/${Q_TEACHER:-qfunc_adapter}"
               --opd-kl-coef "${AUX_BETA:?set AUX_BETA (aq_report.py beta_b1)}" --opd-baseline exact)
+  # Thinking on (reward PLAN §13.9): the Q-function learned from paraphrased reasoning summaries, so the first aux
+  # runs add β·A^Q on reply tokens only, not on the policy's own thinking (before each turn's </think>).
+  [ "${AUX_REPLY_ONLY:-0}" != 1 ] || GRPO_ARGS+=(--opd-aux-reply-only --opd-think-end-token-id "${THINK_END_ID:-248069}")
 fi
 OPTIM_ARGS=(
   --optimizer adam --lr 1e-5 --lr-decay-style constant     # §3a
@@ -40,9 +44,15 @@ SAVE_ARGS=(
 # Optional warm start from an SFT adapter (D15): its weights only. The SFT folder also holds SFT's step
 # count, which Miles would restore and then skip that many GRPO steps; copying the weights avoids that.
 INIT_ADAPTER=${INIT_ADAPTER:-}                             # e.g. /root/ckpt/sft_smoke1/iter_0000007/adapter
+# An HF/PEFT adapter (adapter_model.safetensors, e.g. the Q-function via grpo/q_adapter.py) loads weights only and is
+# sliced for any TP; native shards (adapter_megatron_rank*.pt) need the parallel layout they were saved with.
 if [ -n "$INIT_ADAPTER" ]; then
   mkdir -p "$SAVE_DIR/init_adapter"
-  cp "$INIT_ADAPTER"/adapter_config.json "$INIT_ADAPTER"/adapter_megatron_rank*.pt "$SAVE_DIR/init_adapter/"
+  if [ -f "$INIT_ADAPTER/adapter_model.safetensors" ]; then
+    cp "$INIT_ADAPTER"/adapter_config.json "$INIT_ADAPTER"/adapter_model.safetensors "$SAVE_DIR/init_adapter/"
+  else
+    cp "$INIT_ADAPTER"/adapter_config.json "$INIT_ADAPTER"/adapter_megatron_rank*.pt "$SAVE_DIR/init_adapter/"
+  fi
   GRPO_ARGS+=(--lora-adapter-path "$SAVE_DIR/init_adapter")   # same LoRA shape: both use common.sh
 fi
 # Continue a run from a saved iteration: adapter, Adam, scheduler and step count (Miles restore_lora_adapter).
@@ -55,11 +65,11 @@ fi
 SGLANG_MEM=${SGLANG_MEM:-0.85}                   # GPU share for SGLang weights + KV pool; Phase 2 tunes it
 SGLANG_SERVER=(                                  # SGLang's own flags; Miles takes each as --sglang-<flag>, test T2 as is
   --mem-fraction-static "$SGLANG_MEM"             # 0.85 x 141 = 120 GB: 55 weights + adapter, ~65 KV pool
-  --context-length $((MAX_LEN + MAX_TURN_TOKENS)) # 56k, so the turn that crosses 48k can finish
+  --context-length "${SGLANG_CONTEXT:-$((MAX_LEN + MAX_TURN_TOKENS))}"   # 56k: the turn crossing 48k can finish
   --dtype bfloat16 --lora-backend triton          # as Miles' native LoRA example; rank = --lora-rank
   ${SGLANG_EXTRA:-}                               # set from integration test T2 (integration_tests.md)
 )
-SGLANG_ARGS=(--rollout-num-gpus 1 --rollout-num-gpus-per-engine 1 "${SGLANG_SERVER[@]/#--/--sglang-}")
+SGLANG_ARGS=(--rollout-num-gpus "${GPUS:-1}" --rollout-num-gpus-per-engine "${ENGINE_GPUS:-1}" "${SGLANG_SERVER[@]/#--/--sglang-}")
 AGENT_ARGS=(
   --custom-generate-function-path miles.rollout.generate_hub.agentic_tool_call.generate   # agent loop, TITO
   --custom-agent-function-path swe_agent_function.run      # POSTs each trial to $AGENT_SERVER_URL/run
