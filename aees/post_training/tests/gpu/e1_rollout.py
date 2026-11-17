@@ -60,7 +60,9 @@ def main() -> None:
         reward = float(rng.random() < 0.46)                             # Qwen's pass rate on these tasks
         s = Sample(group_index=i // 8, index=i, prompt="x", tokens=prompt + response, response_length=len(response),
                    reward=reward, loss_mask=mask, rollout_log_probs=[-0.3] * len(response),
-                   status=Sample.Status.COMPLETED)
+                   status=Sample.Status.COMPLETED,
+                   metadata={"reward": reward, "exit_status": "Submitted", "agent_metrics": {}})   # as the agent
+                                                                    # server replies, so infra_filter keeps it
         samples.append(s.to_dict())
     a.out.parent.mkdir(parents=True, exist_ok=True)
     torch.save(dict(rollout_id=0, metadata={}, samples=samples), a.out)
