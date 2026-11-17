@@ -10,7 +10,8 @@ read -ra MODEL_ARGS <<< "$(python3 /root/miles/miles/utils/external_utils/model_
 
 CKPT_ARGS=(
   --hf-checkpoint "/root/models/$MODEL"          # tokenizer, config, weights for SGLang
-  --load "/root/models/${MODEL}_torch_dist"      # base weights for Megatron (native LoRA needs torch_dist)
+  --load "${LOAD_DIR:-/root/models/${MODEL}_torch_dist}"   # base weights for Megatron (native LoRA needs torch_dist);
+                                                 #   on resume run.sh points it at a view that adds SAVE_DIR/rollout
   --megatron-to-hf-mode raw                      # the native LoRA path
   --no-load-rng --finetune                       # base weights only (no base step count or RNG)
 )
