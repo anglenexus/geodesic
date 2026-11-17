@@ -20,12 +20,14 @@ RUN=${RUN:?set RUN}
 RUN_ENV=${RUN_ENV:-$DATA/ckpt/$RUN.env}
 [ -f "$RUN_ENV" ] || { echo "no $RUN_ENV: write the run's settings there first"; exit 2; }
 set -a; source "$RUN_ENV"; set +a
-export SAVE_DIR=${SAVE_DIR:-$DATA/ckpt/$RUN} DEST=${DEST:-s3://aees-grpo-backups-611728564241}
-mkdir -p "$SAVE_DIR" "$DATA/monitor/$RUN"
+# The same folder seen from the host (HOST_SAVE) and from the Miles container (SAVE_DIR, as run.sh mounts $DATA/ckpt).
+HOST_SAVE=$DATA/ckpt/$RUN
+export SAVE_DIR=/root/ckpt/$RUN DEST=${DEST:-s3://aees-grpo-backups-611728564241}
+mkdir -p "$HOST_SAVE" "$DATA/monitor/$RUN"
 up() { tmux has-session -t "$1" 2>/dev/null; }
 
 if up train; then echo "train is already running"; exit 0; fi
-if [ -f "$SAVE_DIR/train.exit" ] && [ "$(cat "$SAVE_DIR/train.exit")" = 0 ]; then
+if [ -f "$HOST_SAVE/train.exit" ] && [ "$(cat "$HOST_SAVE/train.exit")" = 0 ]; then
   echo "train already finished (exit 0)"
   up finish || tmux new -d -s finish "cd $HERE && RUN=$RUN DEST=$DEST bash scripts/finish.sh 2>&1 | tee -a $DATA/monitor/$RUN/finish.log"
   exit 0
@@ -37,13 +39,13 @@ if [ -n "${SERVICES:-}" ] && ! up services; then
   tmux new -d -s services "cd $HERE && $SERVICES 2>&1 | tee -a $DATA/monitor/$RUN/services.log"
   sleep "${SERVICES_SETTLE_SEC:-30}"
 fi
-up ckptsync || tmux new -d -s ckptsync "cd $HERE && python3 scripts/ckpt_sync.py --save-dir $SAVE_DIR --dest $DEST \
+up ckptsync || tmux new -d -s ckptsync "cd $HERE && python3 scripts/ckpt_sync.py --save-dir $HOST_SAVE --dest $DEST \
   --run $RUN ${ACTOR_WORLD_SIZE:+--world-size $ACTOR_WORLD_SIZE} 2>&1 | tee -a $DATA/monitor/$RUN/ckpt_sync.log"
 
-rm -f "$SAVE_DIR/train.exit"
-tmux new -d -s train "cd $HERE && RESUME_FROM=auto bash scripts/run.sh grpo; echo \$? > $SAVE_DIR/train.exit"
+rm -f "$HOST_SAVE/train.exit"
+tmux new -d -s train "cd $HERE && RESUME_FROM=auto bash scripts/run.sh grpo; echo \$? > $HOST_SAVE/train.exit"
 up finish || tmux new -d -s finish "cd $HERE && while tmux has-session -t train 2>/dev/null; do sleep 60; done; \
-  if [ \"\$(cat $SAVE_DIR/train.exit 2>/dev/null)\" = 0 ]; then RUN=$RUN DEST=$DEST bash scripts/finish.sh; \
-  else echo \"train exited \$(cat $SAVE_DIR/train.exit 2>/dev/null || echo '?'): no backup/teardown; the watcher decides\"; fi \
+  if [ \"\$(cat $HOST_SAVE/train.exit 2>/dev/null)\" = 0 ]; then RUN=$RUN DEST=$DEST bash scripts/finish.sh; \
+  else echo \"train exited \$(cat $HOST_SAVE/train.exit 2>/dev/null || echo '?'): no backup/teardown; the watcher decides\"; fi \
   2>&1 | tee -a $DATA/monitor/$RUN/finish.log"
-echo "launched $RUN (resumes from the newest sealed checkpoint in $SAVE_DIR, if any)"
+echo "launched $RUN (resumes from the newest sealed checkpoint in $HOST_SAVE, if any)"
