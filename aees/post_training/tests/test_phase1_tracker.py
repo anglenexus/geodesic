@@ -267,7 +267,7 @@ def test_server_serves_page_and_status_with_nothing_live(tmp_path):
         assert r.status == 200
         s = json.loads(r.read())
         assert set(s) == {"run", "generated", "planned", "sources", "progress", "outcomes", "overall", "tasks",
-                          "behaviour", "serving", "reference", "settings", "attempts"}
+                          "behaviour", "serving", "reference", "settings", "attempts", "step"}
         assert s["settings"] == {"thinking": True, "max_model_calls": 64}
         assert s["attempts"]["attempts"] is None and s["overall"]["tmax"]["label"] == "Tmax released eval, TB 2.0, our 20 tasks"
         assert s["behaviour"]["by_outcome"]["passed"] == {"n": 1, "calls": 3, "commands": 3, "agent_min": 8,
