@@ -77,4 +77,17 @@ def test_bad_tab_specs_are_refused(spec):
 
 def test_page_has_the_tab_bar_and_queries_the_tab():
     html = (p1.HERE / "phase1.html").read_text()
-    assert 'id="tabs"' in html and "/tabs.json" in html and '"?tab=" + encodeURIComponent(t)' in html
+    assert 'id="tabs"' in html and "/tabs.json" in html and 'qs.set("tab", t)' in html
+
+
+def test_step_window_splits_trials_at_the_rollout_lines():
+    ends = [100.0, 200.0]
+    assert p1.step_window(ends, 1) == (float("-inf"), 100.0, False)
+    assert p1.step_window(ends, 2) == (100.0, 200.0, False)
+    assert p1.step_window(ends, 3) == (200.0, float("inf"), True)
+    assert p1.folder_start("task__20261117-050232__abc") == 1794891752
+
+
+def test_page_forwards_the_step_query():
+    html = (p1.HERE / "phase1.html").read_text()
+    assert 'qs.set("step", STEP)' in html
