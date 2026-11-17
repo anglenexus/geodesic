@@ -124,6 +124,23 @@ def test_longest_expected_task_starts_first_once_slots_free(start):
     assert all(r["reward"] == 1.0 for _, r in out)
 
 
+def test_each_log_row_records_the_priority_it_started_on(start):
+    """For comparing ordering policies later: expected minutes and their source, queue order, occupancy."""
+    box = FakeBox(delay={"blocker": 0.4})
+    base, log = start([box], slots=1, minutes={"short": 3.0, "long": 30.0})
+    th = threading.Thread(target=run_trial, args=(base, "blocker"))
+    th.start()
+    time.sleep(0.1)
+    run_all(base, ["short", "long"], gap=0.02)
+    th.join()
+    rows = {r["task"]: r for r in map(json.loads, log.read_text().splitlines())}
+    assert rows["long"]["expected_min"] == 30.0 and rows["long"]["expected_src"] == "seed"
+    assert rows["short"]["expected_min"] == 3.0
+    assert rows["blocker"]["expected_src"] == "seed_mean" and rows["blocker"]["expected_min"] == 16.5
+    assert rows["long"]["start"] < rows["short"]["start"] and rows["long"]["waiting_after"] == 1
+    assert all(r["running_after"] == 1 for r in rows.values())
+
+
 def test_unknown_task_gets_the_mean_and_observed_minutes_take_over():
     pool = dispatch.Pool(["a:1"], 1, {"x": 10.0, "y": 20.0})
     assert pool.expected("new") == 15.0
