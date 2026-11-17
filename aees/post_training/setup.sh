@@ -44,6 +44,10 @@ sudo apt-get install -y ca-certificates curl git git-lfs gnupg jq python3 rsync 
 if ! command -v uv >/dev/null; then
   curl -LsSf https://astral.sh/uv/install.sh | sh
 fi
+# S3 checkpoints and backups (ckpt_sync.py, finish.sh) and the Q-function adapter (step 10) need the AWS CLI.
+command -v aws >/dev/null || sudo snap install aws-cli --classic
+# The agent server refuses to start without a Docker Hub entry; trials never pull (images are pre-pulled in step 8).
+mkdir -p ~/.docker; [ -f ~/.docker/config.json ] || echo '{"auths": {"https://index.docker.io/v1/": {}}}' > ~/.docker/config.json
 fi
 
 if want 3; then
