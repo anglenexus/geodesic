@@ -141,14 +141,19 @@ def test_each_log_row_records_the_priority_it_started_on(start):
     assert all(r["running_after"] == 1 for r in rows.values())
 
 
-def test_unknown_task_gets_the_mean_and_observed_minutes_take_over():
-    pool = dispatch.Pool(["a:1"], 1, {"x": 10.0, "y": 20.0})
+def test_unknown_task_gets_the_mean_and_only_the_previous_step_sets_priorities():
+    pool = dispatch.Pool(["a:1"], 1, {"x": 10.0, "y": 20.0}, step_gap=0.05)
     assert pool.expected("new") == 15.0
-    pool.acquire("x")
-    pool.release("a:1", "x", 2.0)
-    pool.acquire("x")
-    pool.release("a:1", "x", 4.0)
+    for m in (2.0, 4.0):                               # step 1: x finishes fast, but its other trials keep the seed
+        pool.acquire("x"); pool.release("a:1", "x", m)
+        assert pool.expected("x") == 10.0
+    time.sleep(0.1)                                    # training: the pool sits empty
+    pool.acquire("x"); assert pool.expected("x") == 3.0 and pool.source("x") == "previous_step"
+    pool.release("a:1", "x", 30.0)                     # step 2 runs long: still step 1's minutes in step 2
     assert pool.expected("x") == 3.0 and pool.expected("y") == 20.0
+    time.sleep(0.1)
+    pool.acquire("y"); pool.release("a:1", "y", 1.0)
+    assert pool.expected("x") == 30.0                  # step 3: step 2's minutes only, not step 1's
     assert dispatch.Pool(["a:1"], 1, {}).expected("anything") == 0.0
 
 
@@ -224,15 +229,17 @@ def test_seed_minutes_cover_the_training_tasks():
     assert sorted(minutes) == sorted(tasks) and all(m > 0 for m in minutes.values())
 
 
-def test_priorities_follow_the_most_recent_trials_and_survive_a_restart(tmp_path):
+def test_previous_step_priorities_survive_a_restart(tmp_path):
     hist = tmp_path / "history.json"
-    pool = dispatch.Pool(["a:1"], 1, {"x": 10.0, "y": 20.0}, history=str(hist), window=2)
-    for m in (50.0, 1.0, 3.0):                         # only the last 2 count: (1 + 3) / 2
-        pool.acquire("x"); pool.release("a:1", "x", m)
-    assert pool.expected("x") == 2.0 and pool.source("x") == "recent_mean"
-    assert json.loads(hist.read_text()) == {"x": [1.0, 3.0]}
-    again = dispatch.Pool(["a:1"], 1, {"x": 10.0, "y": 20.0}, history=str(hist), window=2)   # e.g. after preemption
-    assert again.expected("x") == 2.0 and again.expected("y") == 20.0
+    hist.write_text(json.dumps({"previous": {"x": [6.0, 8.0]}}))                 # seed: the latest rollout
+    pool = dispatch.Pool(["a:1"], 1, {"x": 10.0}, history=str(hist), step_gap=60)
+    assert pool.expected("x") == 7.0
+    pool.acquire("x"); pool.release("a:1", "x", 1.0)                             # mid-step, then preempted
+    again = dispatch.Pool(["a:1"], 1, {"x": 10.0}, history=str(hist), step_gap=60)
+    assert again.expected("x") == 7.0 and again.current == {"x": [1.0]}         # same step, same priorities
+    time.sleep(0.01)
+    again.step_gap = 0.0                                                         # the relaunch idles a while first:
+    again.acquire("x"); assert again.expected("x") == 7.0                       # the half step is not rolled over
 
 
 def test_fixed_order_keeps_the_seed_minutes():                       # phase 1: longest time limit first throughout

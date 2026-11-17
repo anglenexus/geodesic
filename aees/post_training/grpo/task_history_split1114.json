@@ -1,4 +1,5 @@
 {
+"previous": {
 "cobol-modernization": [
 4.68,
 5.39,
@@ -199,4 +200,6 @@
 16.31,
 16.31
 ]
+},
+"source": "trainroll45_1116 (45 agents, temperature 1.0, 15-min cap)"
 }
