@@ -1,0 +1,208 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>GRPO Runs</title>
+<!-- Served by monitor/grpo_runs.py: /tabs.json once, /data.json?tab=<run> every 30 s. Times in Pacific Time. -->
+<style>
+:root { --bg:#fbfaf7; --panel:#ffffff; --ink:#1d1d1b; --muted:#6b6a65; --line:#e4e2dc; --grid:#efede8;
+        --s-roll:#2a78d6; --s-train:#1baf7a; --s1:#2a78d6; --good:#15803d; --bad:#b91c1c; --warn:#b45309; }
+@media (prefers-color-scheme: dark) { :root:not([data-theme="light"]) {
+        --bg:#151513; --panel:#1d1d1a; --ink:#ecebe6; --muted:#a3a19a; --line:#34332f; --grid:#2a2926;
+        --s-roll:#3987e5; --s-train:#199e70; --s1:#3987e5; --good:#4ade80; --bad:#f87171; --warn:#fbbf24; } }
+:root[data-theme="dark"] { --bg:#151513; --panel:#1d1d1a; --ink:#ecebe6; --muted:#a3a19a; --line:#34332f; --grid:#2a2926;
+        --s-roll:#3987e5; --s-train:#199e70; --s1:#3987e5; --good:#4ade80; --bad:#f87171; --warn:#fbbf24; }
+* { box-sizing:border-box; }
+body { margin:0; background:var(--bg); color:var(--ink); font:14px/1.45 -apple-system, system-ui, sans-serif; }
+main { max-width:1200px; margin:0 auto; padding:20px 16px 48px; }
+h1 { font-size:20px; margin:0; } h2 { font-size:15px; margin:0 0 8px; }
+a { color:var(--s1); }
+.top { display:flex; align-items:baseline; gap:12px; flex-wrap:wrap; }
+.sub { color:var(--muted); font-size:13px; }
+.tabs { display:flex; gap:4px; flex-wrap:wrap; margin:12px 0 8px; }
+.tabs a { padding:4px 12px; border:1px solid var(--line); border-radius:6px; text-decoration:none; color:inherit; }
+.tabs a.on { background:var(--s1); color:#fff; border-color:var(--s1); }
+.tabs a.ext { color:var(--muted); border-style:dashed; }
+.card { background:var(--panel); border:1px solid var(--line); border-radius:10px; padding:14px 16px; margin-bottom:14px; }
+.banner { border-color:var(--bad); }
+.banner b { color:var(--bad); }
+pre { white-space:pre-wrap; word-break:break-word; font-size:12px; margin:6px 0 0; color:var(--muted); }
+.tiles { display:grid; grid-template-columns:repeat(auto-fit, minmax(160px, 1fr)); gap:10px; margin-bottom:14px; }
+.tile { background:var(--panel); border:1px solid var(--line); border-radius:8px; padding:10px 12px; }
+.tile b { display:block; font-size:22px; font-variant-numeric:tabular-nums; }
+.tile span { color:var(--muted); font-size:12px; }
+.bar { display:flex; height:14px; border-radius:4px; overflow:hidden; background:var(--grid); margin:8px 0 4px; }
+.bar i { display:block; height:100%; }
+.legend { display:flex; gap:14px; flex-wrap:wrap; font-size:12px; color:var(--muted); }
+.legend i { display:inline-block; width:10px; height:10px; border-radius:2px; margin-right:5px; vertical-align:-1px; }
+.charts { display:grid; grid-template-columns:repeat(auto-fit, minmax(260px, 1fr)); gap:14px; }
+.charts .card { margin:0; }
+svg { width:100%; height:auto; display:block; overflow:visible; }
+svg text { fill:var(--muted); font-size:10px; font-variant-numeric:tabular-nums; }
+.scroll { overflow-x:auto; }
+table { border-collapse:collapse; width:100%; font-size:12px; font-variant-numeric:tabular-nums; }
+th, td { padding:5px 7px; border-bottom:1px solid var(--line); text-align:right; white-space:nowrap; }
+th { color:var(--muted); font-weight:600; position:sticky; top:0; background:var(--panel); }
+td:first-child, th:first-child, td.l { text-align:left; }
+tr.open td { background:color-mix(in srgb, var(--s1) 8%, transparent); }
+.muted { color:var(--muted); }
+#tip { position:fixed; pointer-events:none; background:var(--panel); border:1px solid var(--line); border-radius:6px;
+       padding:6px 8px; font-size:12px; box-shadow:0 2px 8px rgba(0,0,0,.15); display:none; z-index:10; }
+</style>
+</head>
+<body>
+<main>
+  <div class="top"><h1>GRPO runs</h1><span class="sub" id="sub">loading…</span></div>
+  <nav class="tabs" id="tabs"></nav>
+  <div id="view"></div>
+</main>
+<div id="tip"></div>
+<script>
+const TZ = "America/Los_Angeles";
+const $ = id => document.getElementById(id);
+function el(tag, attrs = {}, ...kids) {
+  const n = tag === "svg" || attrs.svg ? document.createElementNS("http://www.w3.org/2000/svg", tag) : document.createElement(tag);
+  for (const [k, v] of Object.entries(attrs)) if (k !== "svg" && v != null) n.setAttribute(k, v);
+  for (const k of kids.flat()) if (k != null && k !== false) n.append(k instanceof Node ? k : String(k));
+  return n;
+}
+const S = (tag, attrs = {}, ...kids) => el(tag, {...attrs, svg: true}, ...kids);
+const clock = t => t == null ? "–" : new Date(t * 1000).toLocaleString("en-US", {timeZone: TZ, month: "short", day: "numeric", hour: "numeric", minute: "2-digit"});
+const pct = v => v == null ? "–" : (100 * v).toFixed(1) + "%";
+const num = (v, d = 0) => v == null ? "–" : Number(v).toLocaleString("en-US", {maximumFractionDigits: d, minimumFractionDigits: d});
+const dur = s => s == null ? "–" : s < 3600 ? Math.round(s / 60) + " min" : (s / 3600).toFixed(1) + " h";
+const sci = v => v == null ? "–" : Math.abs(v) >= 0.01 || v === 0 ? Number(v).toFixed(4) : Number(v).toExponential(2);
+
+let tabs = [], earlier = null, timer;
+const current = () => decodeURIComponent(location.hash.slice(1)) || (tabs[0] || {}).run;
+
+function tip(node, html) {
+  node.addEventListener("mousemove", e => { const t = $("tip"); t.replaceChildren(...html); t.style.display = "block";
+    t.style.left = Math.min(e.clientX + 12, innerWidth - 220) + "px"; t.style.top = e.clientY + 12 + "px"; });
+  node.addEventListener("mouseleave", () => $("tip").style.display = "none");
+}
+
+function drawTabs() {
+  $("tabs").replaceChildren(...tabs.map(t => el("a", {href: "#" + encodeURIComponent(t.run), class: t.run === current() ? "on" : null}, t.label)),
+    earlier ? el("a", {href: earlier, class: "ext", target: "_blank"}, "earlier runs (vanilla vs aux, Nov 3) ↗") : null);
+}
+
+// one chart per measure (no dual axes): points per step; `open` marks the step whose rollout is still running
+function chart(title, steps, get, fmt, opts = {}) {
+  const W = 300, H = 150, L = 40, R = 8, T = 8, B = 22;
+  const pts = steps.map(s => ({s, v: get(s)})).filter(p => p.v != null);
+  const card = el("div", {class: "card"}, el("h2", {}, title));
+  if (!pts.length) return card.append(el("div", {class: "sub"}, "no data yet")), card;
+  const n = Math.max(opts.planned || 0, ...steps.map(s => s.step));
+  const maxV = opts.max ?? (Math.max(...pts.map(p => p.v)) * 1.1 || 1), minV = opts.min ?? 0;
+  const x = k => L + (W - L - R) * (n <= 1 ? 0.5 : (k - 1) / (n - 1)), y = v => T + (H - T - B) * (1 - (v - minV) / (maxV - minV || 1));
+  const svg = S("svg", {viewBox: `0 0 ${W} ${H}`, role: "img", "aria-label": title});
+  for (const f of [0, 0.5, 1]) { const v = minV + f * (maxV - minV);
+    svg.append(S("line", {x1: L, x2: W - R, y1: y(v), y2: y(v), stroke: "var(--grid)"}), S("text", {x: L - 4, y: y(v) + 3, "text-anchor": "end"}, fmt(v))); }
+  svg.append(S("text", {x: L, y: H - 6}, "step 1"), S("text", {x: W - R, y: H - 6, "text-anchor": "end"}, "step " + n));
+  if (opts.stack) {                                          // stacked bars: rollout, then training
+    const bw = Math.max(2, (W - L - R) / n - 2);
+    for (const p of pts) { let base = 0;
+      for (const [key, color, name] of opts.stack) { const v = p.s._st[key] || 0; if (!v) continue;
+        const r = S("rect", {x: x(p.s.step) - bw / 2, y: y(base + v), width: bw, height: Math.max(0, y(base) - y(base + v)) - (base ? 2 : 0), fill: color, rx: 2});
+        tip(r, [el("b", {}, `step ${p.s.step}`), el("div", {}, `${name}: ${fmt(v)}`)]); svg.append(r); base += v; } }
+  } else {
+    const closed = pts.filter(p => !p.s._open);
+    if (closed.length > 1) svg.append(S("polyline", {points: closed.map(p => `${x(p.s.step)},${y(p.v)}`).join(" "), fill: "none", stroke: "var(--s1)", "stroke-width": 2}));
+    for (const p of pts) {
+      const c = S("circle", {cx: x(p.s.step), cy: y(p.v), r: 4, fill: p.s._open ? "var(--panel)" : "var(--s1)", stroke: "var(--s1)", "stroke-width": 2});
+      tip(c, [el("b", {}, `step ${p.s.step}`), el("div", {}, `${fmt(p.v)}${p.s._open ? " (rollout so far)" : ""}`)]);
+      svg.append(S("circle", {cx: x(p.s.step), cy: y(p.v), r: 10, fill: "transparent"}), c);
+    }
+  }
+  card.append(svg);
+  if (opts.note) card.append(el("div", {class: "sub"}, opts.note));
+  return card;
+}
+
+function render(d) {
+  const steps = d.steps || [], per = d.per_step || 160, m = s => s.metrics || {};
+  steps.forEach(s => { s._open = !s.rollout_logged; s._st = {roll: m(s)["perf/train_wait_time"] ?? (s._open ? null : s.rollout_wall), train: m(s)["perf/train_time"]}; });
+  const trained = steps.filter(s => s.trained), lastT = trained[trained.length - 1];
+  const live = d.live, open = d.open;
+  const stale = d.error ? ` · last read failed: ${d.error}` : "";
+  $("sub").textContent = `${d.run} on ${d.host || "?"} · updated ${clock(d.updated)} PT${stale}`;
+  document.title = `${d.label}: step ${open ? open.step : steps.length}`;
+  const v = [];
+  if (d.train_exit != null && d.train_exit !== "0") v.push(el("div", {class: "card banner"},
+    el("b", {}, `Training exited with code ${d.train_exit}`), d.finish ? el("span", {class: "sub"}, " · " + d.finish.split("\n").pop()) : null,
+    d.train_error ? el("pre", {}, d.train_error) : null));
+  if (d.sync_error) v.push(el("div", {class: "card"}, el("span", {class: "sub"}, "trial sync: " + d.sync_error)));
+
+  // live rollout of the open step
+  if (open && !(d.train_exit != null && !open.done && !(live && live.running))) {
+    const run = live ? live.running : 0, wait = live ? live.waiting : 0, done = open.done;
+    const w = x => (100 * x / Math.max(per, done + run + wait)) + "%";
+    v.push(el("div", {class: "card"},
+      el("h2", {}, `Step ${open.step} rollout `, el("a", {href: `${d.rollout_url}/?step=${open.step}`, target: "_blank"}, "open rollout view ↗")),
+      el("div", {class: "bar"}, el("i", {style: `width:${w(done)};background:var(--s-train)`}), el("i", {style: `width:${w(run)};background:var(--s-roll)`})),
+      el("div", {class: "legend"},
+        el("span", {}, el("i", {style: "background:var(--s-train)"}), `done ${done}`),
+        el("span", {}, el("i", {style: "background:var(--s-roll)"}), `running ${live ? run : "–"}`),
+        el("span", {}, el("i", {style: "background:var(--grid)"}), `waiting ${live ? wait : "–"}`),
+        el("span", {}, `of ${per} · passed ${open.passed}/${done} (${pct(done ? open.passed / done : null)}) · timeouts ${open.timeouts}`),
+        el("span", {}, live ? `dispatcher: ${live.free} free slots` : "dispatcher not answering"))));
+  } else if (steps.length && d.train_exit == null) {
+    v.push(el("div", {class: "card"}, el("span", {class: "sub"}, `Rollout ${steps.length} complete; training step ${steps.length} (log-probs, update, weight sync)`)));
+  }
+
+  // tiles
+  const times = trained.map(s => m(s)["perf/step_time"]).filter(x => x != null);
+  const avg = times.length ? times.reduce((a, b) => a + b, 0) / times.length : null;
+  const left = (d.planned_steps || 50) - trained.length;
+  const first = steps[0] ? m(steps[0])["rollout/raw_reward"] : null, latest = [...steps].reverse().find(s => m(s)["rollout/raw_reward"] != null);
+  const tile = (val, label) => el("div", {class: "tile"}, el("b", {}, val), el("span", {}, label));
+  v.push(el("div", {class: "tiles"},
+    tile(`${trained.length} / ${d.planned_steps || 50}`, "steps trained"),
+    tile(pct(latest ? m(latest)["rollout/raw_reward"] : null), `pass rate, step ${latest ? latest.step : "–"} (Miles raw_reward)`),
+    tile(pct(first), "pass rate, step 1"),
+    tile(dur(avg), "mean step time (rollout + train)"),
+    tile(avg && left > 0 && d.train_exit == null ? clock((lastT ? lastT.train_end : d.updated) + avg * left) : "–", `ETA step ${d.planned_steps || 50} (PT, at mean step time)`),
+    tile(lastT ? sci(m(lastT)["train/grad_norm"]) : "–", `grad norm, step ${lastT ? lastT.step : "–"}`)));
+
+  // charts
+  const plannedSteps = d.planned_steps || 50;
+  const passRate = s => m(s)["rollout/raw_reward"] ?? (s._open && s.done ? s.passed / s.done : null);
+  v.push(el("div", {class: "charts"},
+    chart("Pass rate per step", steps, passRate, v => pct(v).replace(".0%", "%"), {planned: plannedSteps, min: 0, max: 1, note: "Miles' rollout/raw_reward; hollow = the open step so far (dispatcher rows)"}),
+    chart("Step time (min)", steps, s => (s._st.roll || s._st.train) ? (s._st.roll || 0) + (s._st.train || 0) : null, v => (v / 60).toFixed(0),
+      {planned: plannedSteps, stack: [["roll", "var(--s-roll)", "rollout (Miles train_wait)"], ["train", "var(--s-train)", "training (log-probs + update)"]],
+       note: "blue = rollout, green = training"}),
+    chart("Grad norm", trained, s => m(s)["train/grad_norm"], sci, {planned: plannedSteps}),
+    chart("Loss (train/loss)", trained, s => m(s)["train/loss"], sci, {planned: plannedSteps, min: Math.min(0, ...trained.map(s => m(s)["train/loss"] ?? 0)) * 1.1})));
+
+  // per-step table, one rollout link per step
+  const H = ["step", "rollout", "pass rate", "passed / done", "timeouts", "context", "errors", "agent min p50 / p90",
+    "rollout wall", "train", "step time", "grad norm", "loss", "pg clipfrac", "train–rollout KL", "resp tokens (mean)", "truncated", "trained at (PT)"];
+  const rows = [...steps].reverse().map(s => el("tr", {class: s._open ? "open" : null},
+    el("td", {}, s.step),
+    el("td", {class: "l"}, el("a", {href: `${d.rollout_url}/?step=${s.step}`, target: "_blank"}, s._open ? "live ↗" : "rollout ↗")),
+    el("td", {}, pct(m(s)["rollout/raw_reward"] ?? (s.done ? s.passed / s.done : null)) + (m(s)["rollout/raw_reward"] == null && s.done ? "*" : "")),
+    el("td", {}, `${s.passed} / ${s.done}`), el("td", {}, s.timeouts), el("td", {}, s.context), el("td", {}, s.errors),
+    el("td", {}, `${num(s.agent_min_median, 1)} / ${num(s.agent_min_p90, 1)}`),
+    el("td", {}, dur(s.rollout_wall)), el("td", {}, dur(m(s)["perf/train_time"])), el("td", {}, dur(m(s)["perf/step_time"])),
+    el("td", {}, sci(m(s)["train/grad_norm"])), el("td", {}, sci(m(s)["train/loss"])), el("td", {}, sci(m(s)["train/pg_clipfrac"])),
+    el("td", {}, sci(m(s)["train/train_rollout_kl"])), el("td", {}, num(m(s)["rollout/response_lengths"])),
+    el("td", {}, pct(m(s)["rollout/truncated"])), el("td", {}, s.train_end ? clock(s.train_end) : s._open ? "rollout running" : "training")));
+  v.push(el("div", {class: "card"}, el("h2", {}, "Per step"),
+    el("div", {class: "scroll"}, el("table", {}, el("thead", {}, el("tr", {}, H.map(h => el("th", {}, h)))), el("tbody", {}, rows))),
+    el("div", {class: "sub", style: "margin-top:6px"}, `* from the dispatcher's rows (Miles hasn't logged it yet). A step's trials: queued after the previous rollout's log line. ` +
+      `Timeouts = TimeLimitExceeded (15-min agent cap). "rollout ↗" opens that step's environment metrics (tok/s per agent, TTFT/ITL, Tmax reference marks).`)));
+  $("view").replaceChildren(...v);
+}
+
+async function poll() {
+  try { render(await (await fetch("/data.json?tab=" + encodeURIComponent(current()), {cache: "no-store"})).json()); }
+  catch (e) { $("sub").textContent = "tracker not answering: " + e; }
+}
+addEventListener("hashchange", () => { drawTabs(); poll(); });
+fetch("/tabs.json").then(r => r.json()).then(t => { tabs = t.tabs; earlier = t.earlier; drawTabs(); poll(); timer = setInterval(poll, 30000); });
+</script>
+</body>
+</html>
