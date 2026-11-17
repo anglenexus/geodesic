@@ -24,7 +24,7 @@ LORA_ARGS=(
 )
 PERF_ARGS=(
   --tensor-model-parallel-size "${TP:-1}" --pipeline-model-parallel-size 1 --context-parallel-size "${CP:-1}"   # TP1 CP1: one GPU; CP>1 splits each sequence (DeltaNet CP, Miles #885)
-  --use-dynamic-batch-size --max-tokens-per-gpu "$MAX_LEN"   # packing, at most MAX_LEN tokens per pass (§2)
+  --use-dynamic-batch-size --max-tokens-per-gpu "${MAX_TOKENS_PER_GPU:-$MAX_LEN}"   # packing, at most MAX_LEN tokens per pass (§2)
   --recompute-granularity full --recompute-method uniform --recompute-num-layers 1   # keep only layer inputs (§1)
   --log-probs-backend fused                      # log-probs without extra fp32 copies of the 24 GB logits
   --attention-backend flash --attention-softmax-in-fp32 --accumulate-allreduce-grads-in-fp32

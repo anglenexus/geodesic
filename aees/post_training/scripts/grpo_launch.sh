@@ -45,7 +45,7 @@ up ckptsync || tmux new -d -s ckptsync "cd $HERE && python3 scripts/ckpt_sync.py
   --run $RUN ${ACTOR_WORLD_SIZE:+--world-size $ACTOR_WORLD_SIZE} 2>&1 | tee -a $DATA/monitor/$RUN/ckpt_sync.log"
 
 rm -f "$HOST_SAVE/train.exit"
-tmux new -d -s train "cd $HERE && RESUME_FROM=auto bash scripts/run.sh grpo; echo \$? > $HOST_SAVE/train.exit"
+tmux new -d -s train "cd $HERE && RESUME_FROM=auto bash scripts/run.sh grpo 2>&1 | tee -a $DATA/monitor/$RUN/train.log; echo \${PIPESTATUS[0]} > $HOST_SAVE/train.exit"
 up finish || tmux new -d -s finish "cd $HERE && while tmux has-session -t train 2>/dev/null; do sleep 60; done; \
   if [ \"\$(cat $HOST_SAVE/train.exit 2>/dev/null)\" = 0 ]; then RUN=$RUN DEST=$DEST bash scripts/finish.sh; \
   else echo \"train exited \$(cat $HOST_SAVE/train.exit 2>/dev/null || echo '?'): no backup/teardown; the watcher decides\"; fi \
