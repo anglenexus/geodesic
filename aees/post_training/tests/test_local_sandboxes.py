@@ -119,7 +119,8 @@ def test_phase1_refuses_the_cap_in_evaluations(tmp_path, extra):
 
 
 def test_the_cap_is_set_only_by_the_train_mode():
-    """No other script sets the cap; only ec2_box.sh (mode "train") and phase1.sh (TRAIN_ROLLOUT=1) pass it on."""
+    """No other script sets the cap; only ec2_box.sh (mode "train"), phase1.sh (TRAIN_ROLLOUT=1) and grpo_run_env.sh
+    (the GRPO runs' services line, which starts ec2_box.sh in mode "train") pass it on."""
     setters, passers = [], []
     for p in [q for q in sorted((HERE / "scripts").glob("*")) if q.is_file()] + [HERE / "setup.sh"]:
         text = p.read_text()
@@ -128,7 +129,7 @@ def test_the_cap_is_set_only_by_the_train_mode():
         if "TRAIN_AGENT_CAP_SEC" in text:
             passers.append(p.name)
     assert setters == ["ec2_box.sh"]
-    assert sorted(passers) == ["ec2_box.sh", "phase1.sh"]
+    assert sorted(passers) == ["ec2_box.sh", "grpo_run_env.sh", "phase1.sh"]
     box_text = (HERE / "scripts/ec2_box.sh").read_text()
     assert f'[ "${{3:-}}" = train ] && t3="$t3 {CAP_VAR}=' in box_text
 

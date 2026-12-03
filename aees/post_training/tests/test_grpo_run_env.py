@@ -89,5 +89,5 @@ def test_sglang_returns_thinking_apart_from_the_reply(tmp_path, profile):
     thinking and parses only the reply; thinking on with preserve_thinking (h100x8 profile)."""
     args = flags(tmp_path, profile, **({"AUX_BETA": "0.91"} if profile == "aux" else {}))
     assert value(args, "--sglang-reasoning-parser") == "qwen3" and value(args, "--tito-model") == "qwen36"
-    assert (value(args, "--rollout-temperature"), value(args, "--rollout-top-p")) == ("0.7", "0.95")   # = the eval
+    assert (value(args, "--rollout-temperature"), value(args, "--rollout-top-p")) == ("1.0", "0.95")   # T 1 as in SFT; top_p in SGLang only (configs/grpo.sh)
     assert json.loads(value(args, "--apply-chat-template-kwargs")) == {"enable_thinking": True, "preserve_thinking": True}
