@@ -12,8 +12,11 @@ GRPO_ARGS=(
   --num-rollout "$NUM_ROLLOUT"
   --rollout-batch-size "${ROLLOUT_BATCH:-20}" --n-samples-per-prompt "${N_SAMPLES:-8}"   # all 20 tasks x G = 8 (§3f)
   --global-batch-size "${GLOBAL_BATCH:-160}"      # one optimizer update per step: fully on-policy
-  --rollout-temperature 1.0 --rollout-top-p 1.0  # sample from the policy as-is (§3d)
-  --max-seq-len "$MAX_LEN"                        # 48k per trajectory: Harbor ends the trial there and
+  --rollout-temperature "${ROLLOUT_TEMPERATURE:-1.0}" --rollout-top-p "${ROLLOUT_TOP_P:-0.95}"   # user, 2026-11-19: T 1 as in
+                                                  #   SFT (plain softmax), for rollouts and training alike; top_p in SGLang only
+  --rollout-truncation-without-replay             # top_p cuts the sampled tail in SGLang; training scores the sampled tokens
+                                                  #   with the full-vocabulary softmax, as at top_p 1 (grpo/rollout_truncation.patch)
+  --max-seq-len "$MAX_LEN"                        # 65k per trajectory: Harbor ends the trial there and
                                                   #   the session server cuts the sample there (D10)
   --rollout-max-response-len "$MAX_TURN_TOKENS"
   --apply-chat-template-kwargs "${CHAT_TEMPLATE_KWARGS:-{\"enable_thinking\": false\}}"   # thinking off (D13) unless a
@@ -29,8 +32,8 @@ GRPO_ARGS=(
 if [ "${AUX:-0}" = 1 ]; then
   GRPO_ARGS+=(--use-opd --opd-type megatron --opd-teacher-lora-path "/root/models/${Q_TEACHER:-qfunc_adapter}"
               --opd-kl-coef "${AUX_BETA:?set AUX_BETA (aq_report.py beta_b1)}" --opd-baseline exact)
-  # Thinking on (reward PLAN §13.9): the Q-function learned from paraphrased reasoning summaries, so the first aux
-  # runs add β·A^Q on reply tokens only, not on the policy's own thinking (before each turn's </think>).
+  # β·A^Q goes on every generated token, thinking included: the Q-function was trained on successful trajectories
+  # with their thinking (user, 2026-11-17). AUX_REPLY_ONLY=1 limits it to reply tokens (after each turn's </think>).
   [ "${AUX_REPLY_ONLY:-0}" != 1 ] || GRPO_ARGS+=(--opd-aux-reply-only --opd-think-end-token-id "${THINK_END_ID:-248069}")
 fi
 OPTIM_ARGS=(
@@ -66,8 +69,12 @@ fi
 SGLANG_MEM=${SGLANG_MEM:-0.85}                   # GPU share for SGLang weights + KV pool; Phase 2 tunes it
 SGLANG_SERVER=(                                  # SGLang's own flags; Miles takes each as --sglang-<flag>, test T2 as is
   --mem-fraction-static "$SGLANG_MEM"             # 0.85 x 141 = 120 GB: 55 weights + adapter, ~65 KV pool
-  --context-length "${SGLANG_CONTEXT:-$((MAX_LEN + MAX_TURN_TOKENS))}"   # 56k: the turn crossing 48k can finish
+  --context-length "${SGLANG_CONTEXT:-$((MAX_LEN + MAX_TURN_TOKENS))}"   # MAX_LEN + one turn: the turn crossing MAX_LEN can finish
   --dtype bfloat16 --lora-backend triton          # as Miles' native LoRA example; rank = --lora-rank
+  --reasoning-parser qwen3                        # thinking comes back as reasoning_content, apart from the reply: the
+                                                  #   agent records it and parses clean JSON. Without it (to 2026-11-18)
+                                                  #   terminus-2 dropped all thinking and 4-8% of replies failed to
+                                                  #   parse. Miles' parser for --tito-model qwen36; phase1_serve.sh's too
   ${SGLANG_EXTRA:-}                               # set from integration test T2 (integration_tests.md)
 )
 SGLANG_ARGS=(--rollout-num-gpus "${GPUS:-1}" --rollout-num-gpus-per-engine "${ENGINE_GPUS:-1}" "${SGLANG_SERVER[@]/#--/--sglang-}")

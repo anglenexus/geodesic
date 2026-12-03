@@ -17,6 +17,10 @@
 #   started longest expected first by grpo/task_minutes_split1114.json, adapted to this run's means as GRPO does.
 #   The cap exists only in this mode (agent server mode "train"); evaluations (default, FULL=1) never get it.
 #   LOCAL_SANDBOXES=1: task containers + agent server on this node (SLOTS at once, default 45): no EC2 boxes.
+#   TASK_PASS_CAP=100 ATTEMPTS=250 (with TRAIN_ROLLOUT=1): gen 2's data collection (aees/reward GENERATIONS.md):
+#   trials stream attempt by attempt, IN_FLIGHT (60) at once; a task stops at 100 passes or 250 attempts
+#   (STOP_AT_PASSES=N: also stop once N passed in all). MODEL=<dir in $DATA/models>
+#   serves another checkpoint (phase1_serve.sh), e.g. gen 1's GRPO adapter merged into the base.
 set -euo pipefail
 HERE=$(cd "$(dirname "$0")/.." && pwd)                   # aees/post_training
 export DATA=${DATA:-/data}
@@ -40,8 +44,9 @@ TASKS=${TASKS:-$HERE/../harbor/state/$SET_TASKS}
 LIMITS=${LIMITS:-$HERE/grpo/$SET_LIMITS}
 REFERENCE=${REFERENCE:-$HERE/monitor/${SET_REF:-$([ -n "$FULL" ] && echo tb21_reference.json || echo phase1_reference.json)}}
 ENGINES=${ENGINES:-4}
-if [ -n "$TRAIN_ROLLOUT" ]; then                         # GRPO's sampling; the dispatcher adapts to this run's means
-  TEMPERATURE=${TEMPERATURE:-1.0} TOP_P=${TOP_P:-1.0} DISPATCH_ORDER="" SERVE_MODE=train
+if [ -n "$TRAIN_ROLLOUT" ]; then                         # the dispatcher adapts to this run's means, as in GRPO
+  # Sampling as the TB 2.1 evaluation and GRPO from 2026-11-19 (user: one setting for rollouts and evaluation)
+  TEMPERATURE=${TEMPERATURE:-0.7} TOP_P=${TOP_P:-0.95} DISPATCH_ORDER="" SERVE_MODE=train
 else                                                     # Tmax's eval agent (their RL rollouts use 1.0)
   TEMPERATURE=${TEMPERATURE:-0.7} TOP_P=${TOP_P:-0.95} DISPATCH_ORDER=--fixed-order SERVE_MODE=phase1
 fi
@@ -75,7 +80,8 @@ printf '{"tasks": %s, "attempts": %s, "extend_attempts": %s, "temperature": %s, 
   "$(grep -c . "$TASKS")" "$ATTEMPTS" "$EXTEND_TO" "$TEMPERATURE" "$TOP_P" "$SLOTS" "$LOCAL_SANDBOXES" "$CAP_JSON" > "$DATA/monitor/$RUN/settings.json"
 tmux new -d -s p1tracker "RUN=$RUN python3 monitor/phase1.py --port 8771 --engine-ports $ports --reference $REFERENCE --planned $((ATTEMPTS * $(grep -c . "$TASKS")))"
 tmux new -d -s rollout "python3 grpo/rollout_only.py --engines ${engines%,} --tasks $TASKS --attempts $ATTEMPTS \
-  --minutes $LIMITS $EXT_ARGS --temperature $TEMPERATURE --top-p $TOP_P --out $DATA/trials/$RUN/rollouts.jsonl > $DATA/monitor/$RUN/rollout.log 2>&1"
+  --minutes $LIMITS $EXT_ARGS --temperature $TEMPERATURE --top-p $TOP_P ${STOP_AT_PASSES:+--stop-at-passes $STOP_AT_PASSES} ${TASK_PASS_CAP:+--task-pass-cap $TASK_PASS_CAP} --in-flight ${IN_FLIGHT:-60} \
+  --out $DATA/trials/$RUN/rollouts.jsonl > $DATA/monitor/$RUN/rollout.log 2>&1"
 tmux new -d -s deadline "sleep $((DEADLINE_MIN * 60)); tmux kill-session -t rollout; echo STOPPED_AT_DEADLINE >> $DATA/monitor/$RUN/rollout.log"
 tmux new -d -s finish "RUN=$RUN DEST=$DEST WAIT_FOR=rollout TRACKER_PORT=8771 DASHBOARD_HTML=$HERE/monitor/phase1.html \
   NEBIUS_INSTANCE_ID=${NEBIUS_INSTANCE_ID:-} bash scripts/finish.sh > $DATA/monitor/finish.log 2>&1"

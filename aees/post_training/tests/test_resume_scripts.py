@@ -59,20 +59,20 @@ if [ "$1" = new ]; then echo "$4" >> {log}; fi
 
 def test_launch_starts_services_sync_train_and_a_gated_finish(tmp_path):
     made, out = launch(tmp_path)
-    assert made == ["services", "ckptsync", "train", "finish"]
+    assert made == ["guard", "services", "ckptsync", "train", "finish"]   # guard: scripts/node_guard.py
     assert "resumes from the newest sealed checkpoint" in out
 
 
 def test_launch_does_nothing_while_train_runs(tmp_path):
     made, out = launch(tmp_path, sessions=("train",))
-    assert made == [] and "already running" in out
+    assert made == ["guard"] and "already running" in out              # the guard is kept up even then
 
 
 def test_launch_after_a_finished_train_only_starts_finish(tmp_path):
     made, _ = launch(tmp_path, train_exit=0)
-    assert made == ["finish"]
+    assert made == ["guard", "finish"]
 
 
 def test_launch_after_a_crash_restarts_train_but_keeps_running_helpers(tmp_path):
     made, _ = launch(tmp_path, sessions=("services", "ckptsync"), train_exit=1)
-    assert made == ["train", "finish"]
+    assert made == ["guard", "train", "finish"]

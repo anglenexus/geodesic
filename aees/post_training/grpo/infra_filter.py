@@ -15,6 +15,9 @@ from collections import Counter
 logger = logging.getLogger(__name__)
 SERVER_ERRORS = {"TaskNotFound", "InvalidInstanceId", "InvalidSessionServerId", "Flushed", "ImportError"}
 SETUP_EXCEPTIONS = {"EnvironmentStartTimeoutError", "AgentSetupTimeoutError"}   # before the agent's first step
+# The task container's tmux server died under the agent (Terminus-2 raises RuntimeError on its next keystrokes); the
+# commands before it are ordinary ones (make, cp, python edits), so the policy didn't cause it.
+TMUX_GONE = "no server running on /tmp/tmux"
 MIN_VALID = 4          # fewer valid attempts left in a group: mask the whole group (std too noisy)
 MAX_EXCLUDED = 0.10    # more of a step excluded: stop the run (an outage, not noise)
 
@@ -26,7 +29,10 @@ def infra_cause(metadata: dict) -> str | None:
         return "AgentServerUnreachable"                # swe_agent_function.run returned None
     if status.startswith("Error:") or status in SERVER_ERRORS:
         return status                                  # the agent server failed, not the trial
-    exc = (metadata.get("agent_metrics") or {}).get("exception_type", "")
+    metrics = metadata.get("agent_metrics") or {}
+    exc = metrics.get("exception_type", "")
+    if exc == "RuntimeError" and TMUX_GONE in (metrics.get("exception_message") or ""):
+        return "TmuxServerDied"                        # needs the message (grpo/harbor_parser.patch)
     return exc if exc in SETUP_EXCEPTIONS else None    # AgentError, TimeLimitExceeded, ... keep their reward
 
 

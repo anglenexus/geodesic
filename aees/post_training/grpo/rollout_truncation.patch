@@ -1,0 +1,146 @@
+diff --git a/miles/rollout/generate_utils/sampling_mask.py b/miles/rollout/generate_utils/sampling_mask.py
+index 6d47564d7c..015cafa4ac 100644
+--- a/miles/rollout/generate_utils/sampling_mask.py
++++ b/miles/rollout/generate_utils/sampling_mask.py
+@@ -20,6 +20,7 @@ def should_return_sampling_mask(
+         params,
+         replay_enabled=args.use_sampling_support_replay,
+         expected_temperature=float(getattr(args, "rollout_temperature", 1.0)),
++        truncation_without_replay=getattr(args, "rollout_truncation_without_replay", False),
+     )
+ 
+ 
+@@ -28,6 +29,7 @@ def validate_sampling_support_request(
+     *,
+     replay_enabled: bool,
+     expected_temperature: float | None,
++    truncation_without_replay: bool = False,
+ ) -> bool:
+     """Validate one resolved training request against its sampling replay contract."""
+     request_top_p = float(1.0 if sampling_params.get("top_p") is None else sampling_params["top_p"])
+@@ -37,7 +39,7 @@ def validate_sampling_support_request(
+     if not replay_enabled:
+         raw_top_k = sampling_params.get("top_k")
+         request_top_k = -1 if raw_top_k is None else int(raw_top_k)
+-        if request_top_p < 1.0 or request_top_k > 0:
++        if (request_top_p < 1.0 or request_top_k > 0) and not truncation_without_replay:
+             raise ValueError("bounded training-request sampling requires bounded rollout sampling")
+         return False
+ 
+diff --git a/miles/rollout/session/config.py b/miles/rollout/session/config.py
+index 138616d68a..f69a2fed3d 100644
+--- a/miles/rollout/session/config.py
++++ b/miles/rollout/session/config.py
+@@ -31,6 +31,7 @@ class SessionServerConfig(FrozenStrictBaseModel):
+     rollout_top_logprobs_num: int
+     rollout_sampling_logprobs_mode: str
+     rollout_temperature: float
++    rollout_truncation_without_replay: bool = False
+ 
+ 
+ def compute_session_server_config(
+@@ -64,4 +65,5 @@ def compute_session_server_config(
+         rollout_top_logprobs_num=args.rollout_top_logprobs_num,
+         rollout_sampling_logprobs_mode=args.rollout_sampling_logprobs_mode,
+         rollout_temperature=getattr(args, "rollout_temperature", 1.0),
++        rollout_truncation_without_replay=getattr(args, "rollout_truncation_without_replay", False),
+     )
+diff --git a/miles/rollout/session/request_args.py b/miles/rollout/session/request_args.py
+index 387499457d..ee2e845df8 100644
+--- a/miles/rollout/session/request_args.py
++++ b/miles/rollout/session/request_args.py
+@@ -104,6 +104,7 @@ def prepare_chat_request(
+                 request_args,
+                 replay_enabled=sampling_support_replay,
+                 expected_temperature=(sampling_defaults or {}).get("temperature"),
++                truncation_without_replay=config.rollout_truncation_without_replay,
+             )
+         except ValueError as e:
+             raise MessageValidationError(str(e)) from e
+diff --git a/miles/utils/arguments.py b/miles/utils/arguments.py
+index fb929b4233..d3f6130822 100644
+--- a/miles/utils/arguments.py
++++ b/miles/utils/arguments.py
+@@ -767,6 +767,15 @@ def get_miles_extra_args_provider(add_custom_arguments=None):
+                     "returned-support limit because cutoff ties can retain more than top-k tokens."
+                 ),
+             )
++            parser.add_argument(
++                "--rollout-truncation-without-replay",
++                action="store_true",
++                help=(
++                    "apply --rollout-top-p / --rollout-top-k in the inference engine only, without "
++                    "sampling-support replay: training scores the sampled tokens with the full-vocabulary "
++                    "softmax at --rollout-temperature, as with top-p 1, and needs no --rollout-top-k."
++                ),
++            )
+             parser.add_argument(
+                 "--rollout-top-logprobs-num",
+                 type=int,
+@@ -3587,7 +3596,9 @@ def miles_validate_args(args):
+         raise ValueError(f"--rollout-top-p must be in (0, 1], got {args.rollout_top_p}")
+     if args.rollout_top_k != -1 and args.rollout_top_k < 1:
+         raise ValueError(f"--rollout-top-k must be -1 or at least 1, got {args.rollout_top_k}")
+-    args.use_sampling_support_replay = args.rollout_top_p < 1.0 or args.rollout_top_k > 0
++    args.use_sampling_support_replay = (args.rollout_top_p < 1.0 or args.rollout_top_k > 0) and not getattr(
++        args, "rollout_truncation_without_replay", False
++    )
+     args.rollout_sampling_logprobs_mode = "support" if args.use_sampling_support_replay else "selected"
+     if args.use_sampling_support_replay:
+         if args.rollout_top_k == -1:
+diff --git a/tests/fast/rollout/generate_utils/test_sampling_mask.py b/tests/fast/rollout/generate_utils/test_sampling_mask.py
+index 4bcdbdd7a9..23f9784953 100644
+--- a/tests/fast/rollout/generate_utils/test_sampling_mask.py
++++ b/tests/fast/rollout/generate_utils/test_sampling_mask.py
+@@ -69,6 +69,15 @@ def test_unbounded_run_rejects_bounded_training_request():
+         should_return_sampling_mask(args, {"top_p": 1.0, "top_k": 32, "temperature": 1.0})
+ 
+ 
++def test_truncation_without_replay_accepts_a_bounded_training_request_without_a_mask():
++    args = SimpleNamespace(
++        use_sampling_support_replay=False, rollout_temperature=1.0, rollout_truncation_without_replay=True
++    )
++
++    assert should_return_sampling_mask(args, {"top_p": 0.95, "top_k": None, "temperature": 1.0}) is False
++    assert should_return_sampling_mask(args, {"top_p": 0.95, "top_k": 20, "temperature": 1.0}) is False
++
++
+ def test_unbounded_run_treats_an_unset_request_top_k_as_unbounded():
+     args = SimpleNamespace(use_sampling_support_replay=False, rollout_temperature=1.0)
+ 
+diff --git a/tests/fast/rollout/session/test_request_args.py b/tests/fast/rollout/session/test_request_args.py
+index 7e33ed2bf0..e4349c23e3 100644
+--- a/tests/fast/rollout/session/test_request_args.py
++++ b/tests/fast/rollout/session/test_request_args.py
+@@ -166,6 +166,18 @@ class TestPrepareChatRequest:
+                 turn_args=None,
+             )
+ 
++    def test_truncation_without_replay_forwards_a_bounded_request_without_a_mask(self):
++        prepared = prepare_chat_request(
++            {},
++            self._tito(),
++            config=make_session_server_config(rollout_truncation_without_replay=True),
++            turn_args=None,
++            sampling_defaults={"temperature": 1.0, "top_p": 0.95, "top_k": -1},
++        )
++
++        assert prepared.body["top_p"] == 0.95 and prepared.body["temperature"] == 1.0
++        assert "return_sampling_mask" not in prepared.body
++
+     @pytest.mark.parametrize("client_tools", [None, [], [{"function": {"name": "override"}}]])
+     def test_launch_tools_stay_top_level_and_client_tools_override_them(self, client_tools):
+         launch_kwargs = {**self.LAUNCH, "tools": self.TOOLS}
+diff --git a/tests/fast/utils/test_arguments.py b/tests/fast/utils/test_arguments.py
+index d45fb366ab..616c918dd9 100644
+--- a/tests/fast/utils/test_arguments.py
++++ b/tests/fast/utils/test_arguments.py
+@@ -1170,6 +1170,8 @@ def test_fused_log_probs_backend_rejects_what_it_does_not_cover(extra, vocab_siz
+         ([], False),
+         (["--rollout-top-k", "32"], True),
+         (["--rollout-top-p", "0.95", "--rollout-top-k", "32"], True),
++        (["--rollout-top-p", "0.95", "--rollout-truncation-without-replay"], False),
++        (["--rollout-top-p", "0.95", "--rollout-top-k", "32", "--rollout-truncation-without-replay"], False),
+     ],
+ )
+ @pytest.mark.parametrize("candidate_count", [0, 64])

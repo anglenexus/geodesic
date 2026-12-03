@@ -10,6 +10,10 @@ MAGIC | 8-byte length | sha256(payload) | payload (pickle), appended and fsynced
 A preemption can only tear the last record: that one is dropped and the file is cut back before new appends. A bad
 checksum anywhere else is corruption: the whole journal is set aside.
 
+A trial that failed for infrastructure reasons (grpo/infra_filter.infra_cause: e.g. the agent server died with the
+node mid-trial) is neither journaled nor reused: a resume reruns it, like a trial that never finished. Otherwise a
+preemption's casualties would be replayed on every resume and trip infra_filter's outage check (gen 2, step 6).
+
 Miles glue (the generate wrapper and the rollout function) is in grpo/journal_rollout.py; this module has no Miles
 imports so the laptop tests run without it.
 """
@@ -21,7 +25,10 @@ import pickle
 import struct
 import time
 import uuid
+from collections import Counter
 from pathlib import Path
+
+from grpo.infra_filter import infra_cause
 
 logger = logging.getLogger(__name__)
 
@@ -58,6 +65,15 @@ def read_records(path: Path) -> tuple[list, int, bool]:
         records.append(pickle.loads(payload))
         pos = end
     return records, pos, False
+
+
+def infra_failure(samples: list[dict]) -> str | None:
+    """The infrastructure cause of a finished trial's failure (its samples as dicts), or None if it stands."""
+    for d in samples:
+        cause = infra_cause(d.get("metadata") or {})
+        if cause:
+            return cause
+    return None
 
 
 def prompt_key(sample) -> str:
@@ -99,10 +115,17 @@ class Journal:
                         f.flush()
                         os.fsync(f.fileno())
                     logger.warning(f"journal {self.path.name}: dropped a torn last record")
+                rerun = Counter()
                 for r in records[1:]:
+                    cause = infra_failure(r["samples"])
+                    if cause:
+                        rerun[cause] += 1                  # journaled before infra failures were left out
+                        self.restored.pop(r["index"], None)
+                        continue
                     self.restored[r["index"]] = r
                 self._f = open(self.path, "ab")
-                logger.info(f"journal {self.path.name}: {len(self.restored)} finished trials reusable")
+                logger.info(f"journal {self.path.name}: {len(self.restored)} finished trials reusable"
+                            + (f"; rerunning {sum(rerun.values())} infrastructure failures {dict(rerun)}" if rerun else ""))
                 return
             if self.path.exists():
                 self._set_aside("written with other weights" if header else "no header")
@@ -153,16 +176,27 @@ async def journaled_generate(input, *, inner, to_dict, from_dict, wrap):
     out = output.samples
     samples = out if isinstance(out, list) else [out]
     if all(getattr(s.status, "value", s.status) in JOURNAL_STATUSES for s in samples):
-        journal.append(sample.index, key, [to_dict(s) for s in samples], isinstance(out, list))
+        dicts = [to_dict(s) for s in samples]
+        if infra_failure(dicts) is None:                   # an infrastructure failure reruns on resume
+            journal.append(sample.index, key, dicts, isinstance(out, list))
     return output
 
 
+TRAINED = "trained"                                    # journals of trained steps, until ckpt_sync has them in S3
+
+
 def prune(directory: Path, keep_from: int) -> list[Path]:
-    """Delete journals (and set-aside ones) of rollouts before keep_from: their steps are trained and saved."""
+    """Rollouts before keep_from are trained and saved: move their journals to <directory>/trained/, where
+    scripts/ckpt_sync.py uploads them (each is the step's exact token streams, thinking included: training data for
+    the next generation) and then deletes them. Set-aside journals were never trained on: deleted."""
     gone = []
     for p in Path(directory).glob("rollout_*.bin*"):
         k = int(p.name.split("_", 1)[1].split(".", 1)[0])
         if k < keep_from:
-            p.unlink()
+            if p.name.endswith(".bin"):
+                (Path(directory) / TRAINED).mkdir(exist_ok=True)
+                os.replace(p, Path(directory) / TRAINED / p.name)
+            else:
+                p.unlink()
             gone.append(p)
     return gone

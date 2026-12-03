@@ -16,6 +16,9 @@ INFRA = [  # metadata -> the cause infra_cause must return
     *[({"exit_status": "AgentError", "agent_metrics": {"exception_type": e}}, e) for e in sorted(inf.SETUP_EXCEPTIONS)],
     ({"exit_status": "TimeLimitExceeded", "agent_metrics": {"exception_type": "EnvironmentStartTimeoutError"}},
      "EnvironmentStartTimeoutError"),
+    ({"exit_status": "AgentError", "agent_metrics": {"exception_type": "RuntimeError", "exception_message":
+      "x__env: failed to send non-blocking keys: command=\"tmux send-keys -t terminus-2 -- 'make\\n'\", return_code=1, "
+      "stderr=None, stdout='no server running on /tmp/tmux-0/default\\n'"}}, "TmuxServerDied"),
 ]
 KEPT = [  # policy outcomes: reward stands
     {"exit_status": "Submitted", "agent_metrics": {"exception_type": ""}},
@@ -24,6 +27,9 @@ KEPT = [  # policy outcomes: reward stands
     {"exit_status": "TimeLimitExceeded", "agent_metrics": {"exception_type": "VerifierTimeoutError"}},
     {"exit_status": "AgentError", "agent_metrics": {"exception_type": "ContextLengthExceededError"}},
     {"exit_status": "AgentError", "agent_metrics": {"exception_type": "RuntimeError"}},
+    {"exit_status": "AgentError", "agent_metrics": {"exception_type": "RuntimeError", "exception_message": "boom"}},
+    {"exit_status": "AgentError", "agent_metrics": {"exception_type": "ValueError",
+                                                    "exception_message": "no server running on /tmp/tmux-0/default"}},
     {"exit_status": "SequenceLengthLimitExceeded", "agent_metrics": {}},
     {"exit_status": "Unknown", "agent_metrics": None},
 ]
