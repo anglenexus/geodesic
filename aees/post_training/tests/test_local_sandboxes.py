@@ -102,11 +102,11 @@ def test_phase1_training_rollout_on_local_sandboxes(tmp_path):
     assert f"{CAP_VAR}=900" in agent and "CONCURRENCY=45" in agent and "AGENT_PORT=11001" in agent
     rollout = next(c for c in tm if "-s rollout" in c)
     assert "tb21_split1114_train.txt" in rollout and "task_minutes_split1114.json" in rollout
-    assert "--temperature 1.0 --top-p 1.0" in rollout
+    assert "--temperature 0.7 --top-p 0.95" in rollout                       # the eval's sampling (2026-11-19)
     assert not any("box_check" in c for c in calls(tmp_path, "bash"))
     settings = json.loads((data / "monitor/tr1/settings.json").read_text())
     assert settings["agent_cap_sec"] == 900 and settings["agents_at_once"] == 45 and settings["local_sandboxes"] == 1
-    assert settings["temperature"] == 1.0
+    assert (settings["temperature"], settings["top_p"]) == (0.7, 0.95)
 
 
 @pytest.mark.parametrize("extra", [{"FULL": "1", "TRAIN_ROLLOUT": "1"}, {"TRAIN_AGENT_CAP_SEC": "900"},

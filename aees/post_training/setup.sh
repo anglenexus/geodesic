@@ -115,9 +115,12 @@ if [ ! -d "$DATA/src/miles/.git" ]; then
 fi
 git -C "$DATA/src/miles" fetch origin
 git -C "$DATA/src/miles" checkout -- . 2>/dev/null || true             # drop an earlier patch
+git -C "$DATA/src/miles" clean -fdq miles tests 2>/dev/null || true    # and the files it added (aux_q.py, ...)
 git -C "$DATA/src/miles" checkout --detach "$MILES_COMMIT"
 git -C "$DATA/src/miles" apply "$HERE/grpo/aux_reward.patch"   # --opd-baseline exact (auxiliary reward); default unchanged
 git -C "$DATA/src/miles" apply "$HERE/grpo/resubmit_group.patch"   # --resubmit-dropped-groups: rerun the same prompt
+git -C "$DATA/src/miles" apply "$HERE/grpo/logits_chunk.patch"   # --logits-chunk-size: logits per chunk (off unless set)
+git -C "$DATA/src/miles" apply "$HERE/grpo/rollout_truncation.patch"   # --rollout-truncation-without-replay (off unless set)
 (cd "$HERE" && uv sync --python 3.12)    # our host-side scripts (export, split, tests)
 fi
 

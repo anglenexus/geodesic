@@ -64,8 +64,9 @@ class Agent:
     """The agent loop: each trial is random. deterministic=True: seeded by the trial, as if the same weights and seed
     gave the same trial; False: a rerun gives a different trial (what really happens)."""
 
-    def __init__(self, deterministic=True, aborted=()):
+    def __init__(self, deterministic=True, aborted=(), unreachable=()):
         self.calls, self.deterministic, self.aborted = [], deterministic, set(aborted)
+        self.unreachable = set(unreachable)                # the agent server died: no exit_status in the reply
 
     async def __call__(self, inp):
         s = inp.sample
@@ -74,7 +75,9 @@ class Agent:
         n = rng.randint(3, 9)
         out = dataclasses.replace(s, tokens=[rng.randint(0, 50000) for _ in range(n)],
                                   rollout_log_probs=[-rng.random() for _ in range(n)], loss_mask=[1] * n,
-                                  metadata={"reward": float(rng.random() < 0.5), "agent_metrics": {"turns": n}},
+                                  metadata={"reward": 0.0, "agent_metrics": {}} if s.index in self.unreachable else
+                                  {"reward": float(rng.random() < 0.5), "exit_status": "Submitted",
+                                   "agent_metrics": {"turns": n}},
                                   status=Status.ABORTED if s.index in self.aborted else Status.COMPLETED)
         return Out(samples=out)
 
@@ -210,13 +213,14 @@ def test_aborted_and_eval_trials_are_not_journaled(tmp_path):
     assert j2.recorded == 0
 
 
-def test_prune_keeps_the_last_two_rollouts(tmp_path):
+def test_prune_keeps_the_last_two_rollouts_and_moves_trained_ones_for_upload(tmp_path):
     for k in range(5):
         journal.Journal(tmp_path, k, "ckpt:w").close()
     (tmp_path / "rollout_1.bin.stale-x").write_bytes(b"")
     gone = journal.prune(tmp_path, keep_from=3)
-    assert sorted(p.name for p in tmp_path.iterdir()) == ["rollout_3.bin", "rollout_4.bin"]
-    assert len(gone) == 4
+    assert sorted(p.name for p in tmp_path.glob("rollout_*")) == ["rollout_3.bin", "rollout_4.bin"]
+    assert sorted(p.name for p in (tmp_path / "trained").iterdir()) == ["rollout_0.bin", "rollout_1.bin", "rollout_2.bin"]
+    assert len(gone) == 4                                         # the set-aside journal is deleted
 
 
 def test_with_run_state_a_resume_from_the_same_checkpoint_reuses_and_a_retrained_one_does_not(tmp_path):
@@ -321,3 +325,36 @@ def test_the_wrapper_passes_the_inner_generate_functions_flags_to_miles(monkeypa
     jr.generate.add_arguments(parser)
     a = parser.parse_args(["--custom-agent-function-path", "swe_agent_function.run", "--max-seq-len", "65536"])
     assert a.max_seq_len == "65536"
+
+
+def test_infrastructure_failures_are_not_journaled_and_rerun_on_resume(tmp_path):
+    """Gen 2, step 6: a preemption killed the agent server under 44 running trials. Their failures must rerun on
+    resume, not be replayed into a step that infra_filter then rejects."""
+    j = journal.Journal(tmp_path, 5, "ckpt:w")
+    run(rollout(j, Agent(unreachable={2, 9, 10})))
+    j.close()
+    assert j.recorded == 13
+    j2 = journal.Journal(tmp_path, 5, "ckpt:w")
+    agent = Agent()
+    done = run(rollout(j2, agent))
+    assert sorted(agent.calls) == [2, 9, 10] and j2.reused == 13
+    assert sorted(s.index for s in done) == list(range(16))     # every task still gets its full group
+    assert all(s.metadata.get("exit_status") for s in done)
+
+
+def test_a_journal_that_already_holds_infrastructure_failures_reruns_them(tmp_path):
+    """A journal written before the fix: its infra-failed records are skipped on resume, the rest reused."""
+    j = journal.Journal(tmp_path, 5, "ckpt:w")
+    for s in prompts():
+        bad = s.index in (1, 6)
+        d = dataclasses.replace(s, metadata={} if bad else {"exit_status": "Submitted", "reward": 1.0}).to_dict()
+        j.append(s.index, journal.prompt_key(s), [d], False)
+    j.close()
+    j2 = journal.Journal(tmp_path, 5, "ckpt:w")
+    assert sorted(set(range(16)) - set(j2.restored)) == [1, 6]
+    agent = Agent()
+    run(rollout(j2, agent))
+    assert sorted(agent.calls) == [1, 6]
+    j2.close()
+    j3 = journal.Journal(tmp_path, 5, "ckpt:w")                  # the reruns are journaled after the bad records
+    assert sorted(j3.restored) == list(range(16)) and journal.infra_failure(j3.restored[1]["samples"]) is None

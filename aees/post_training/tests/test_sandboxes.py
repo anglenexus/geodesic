@@ -220,7 +220,7 @@ def test_box_serve_phase1_sets_the_tmax_aligned_env(box, tmp_path):      # align
 
 def test_agent_server_takes_the_output_cap_from_the_env():
     text = (HERE / "scripts/agent_server.sh").read_text()
-    assert "AGENT_MAX_OUTPUT_TOKENS=${AGENT_MAX_OUTPUT_TOKENS:-8192}" in text and "MAX_LEN=${MAX_LEN:-49152}" in text
+    assert "AGENT_MAX_OUTPUT_TOKENS=${AGENT_MAX_OUTPUT_TOKENS:-8192}" in text and "MAX_LEN=${MAX_LEN:-65536}" in text
 
 
 def test_phase1_serve_starts_four_tp2_engines(tmp_path):
@@ -279,9 +279,10 @@ def grpo_arrays(**env) -> dict:
 def test_grpo_config_defaults_and_overrides():
     a = grpo_arrays()
     assert a["SGLANG_SERVER"] == ["--mem-fraction-static", "0.85", "--context-length", "57344", "--dtype", "bfloat16",
-                                  "--lora-backend", "triton"]
+                                  "--lora-backend", "triton", "--reasoning-parser", "qwen3"]
     assert a["SGLANG_ARGS"][4:] == ["--sglang-mem-fraction-static", "0.85", "--sglang-context-length", "57344",
-                                    "--sglang-dtype", "bfloat16", "--sglang-lora-backend", "triton"]
+                                    "--sglang-dtype", "bfloat16", "--sglang-lora-backend", "triton",
+                                    "--sglang-reasoning-parser", "qwen3"]
     assert a["SAVE_ARGS"] == ["--save", "/tmp/s", "--save-interval", "1"]     # every step (cost_roi.md E4)
     g = a["GRPO_ARGS"]
     assert g[g.index("--rollout-batch-size") + 1] == "20" and g[g.index("--n-samples-per-prompt") + 1] == "8"
@@ -312,7 +313,7 @@ def test_t3_groups_survive_the_infra_filter():
 def test_preflight_t0_records_rows(tmp_path):
     docker = r'''
 case "$*" in
-  *"--help"*) echo "--mem-fraction-static --context-length --dtype --lora-backend --enable-lora --max-lora-rank --lora-target-modules --lora-paths" ;;
+  *"--help"*) echo "--mem-fraction-static --context-length --dtype --lora-backend --reasoning-parser --enable-lora --max-lora-rank --lora-target-modules --lora-paths" ;;
   *nvidia-smi*) echo "GPU 0: NVIDIA H200" ;;
 esac'''
     curl = r'''

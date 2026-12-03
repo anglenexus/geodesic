@@ -5,7 +5,8 @@ Adapted from aees/reward/scripts/preempt_watch.py (the Q-function run's watcher)
 
 Every POLL seconds, from the node's state (Nebius), the run's final status (S3 <run>/monitor/backup_status, written by
 finish.sh), the node's tmux sessions and $SAVE_DIR/train.exit:
-  final BACKUP_OK                                  delete the node, check it is gone, exit 0
+  final BACKUP_OK                                  delete the node, check it is gone, exit 0 (--keep-node: stop it
+                                                   instead, keeping its disk for the next stage; aees/reward GENERATIONS.md)
   final anything else                              notify, delete nothing, exit 1 (for the user to review)
   STOPPED / STOPPING (preempted: Nebius stops)    start it again (each poll while there is no capacity)
   RUNNING, train or finish running                 fine
@@ -141,6 +142,10 @@ class Node:
                 return False, f"{name} failed: {(r.stdout + r.stderr).strip()[-300:]}"
         return self.launch()
 
+    def stop(self):
+        r = self.nebius("compute", "instance", "stop", "--id", self.env()["NEBIUS_INSTANCE_ID"], timeout=900)
+        return r.returncode == 0, (r.stdout + r.stderr).strip()[-300:]
+
     def delete(self):
         e = self.env()
         self.nebius("compute", "instance", "delete", "--id", e["NEBIUS_INSTANCE_ID"], timeout=900)
@@ -188,6 +193,12 @@ def tick(node, memo: dict) -> str | None:
             return "review"
         return None
 
+    if action == "teardown" and a.keep_node:
+        ok, out = node.stop()
+        if ok:
+            say("done", f"run {a.run} done and backed up; node stopped (kept)")
+            return "done"
+        return failed("stop_failed", out)
     if action == "teardown":
         if node.delete():
             say("done", f"run {a.run} done and backed up; node deleted")
@@ -245,6 +256,7 @@ def main(argv=None):
     ap.add_argument("--max-crash-relaunches", type=int, default=2)
     ap.add_argument("--poll", type=float, default=60)
     ap.add_argument("--max-polls", type=int, default=0)
+    ap.add_argument("--keep-node", action="store_true", help="when done and backed up: stop the node, never delete it")
     args = ap.parse_args(argv)
     node, memo, polls = Node(args), {}, 0
     while True:

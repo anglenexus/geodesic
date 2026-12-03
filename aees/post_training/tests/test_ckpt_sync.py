@@ -26,7 +26,8 @@ class FakeS3:
 
     def upload_file(self, local, key):
         (self.root / key).parent.mkdir(parents=True, exist_ok=True)
-        shutil.copy(local, self.root / key)
+        if not (self.drop and Path(key).match(self.drop)):
+            shutil.copy(local, self.root / key)
         return True
 
     def sizes(self, key):
@@ -108,3 +109,67 @@ def test_restore_brings_back_the_newest_verified_checkpoint(tmp_path):
     assert (run_state.rollout_dir(new, 1) / "data_source" / "state.pt").read_bytes() == b"cursor1"
     assert (new / run_state.FINGERPRINT).read_text() == '{"args": "x"}'
     assert ckpt_sync.restore_latest(tmp_path / "x", "nope", s3) is None
+
+
+def test_trained_journals_go_up_after_their_checkpoint_and_leave_the_disk_only_then(tmp_path):
+    """Rollout k's journal (exact token streams with thinking: next generation's SFT data) is uploaded once
+    checkpoint k is verified; a journal journal.prune moved to trained/ is deleted locally after that."""
+    from grpo import journal
+    save = setup_run(tmp_path, ks=(0, 1))
+    for k in range(3):
+        journal.Journal(save / "journal", k, "ckpt:w").close()
+    journal.prune(save / "journal", keep_from=1)                             # rollout 0 is trained: to trained/
+    s3 = FakeS3(tmp_path / "s3")
+    assert ckpt_sync.sync_journals(save, "r1", s3) == []                    # no checkpoint verified yet
+    assert ckpt_sync.sync_once(save, "r1", s3, keep=5) == [0, 1]
+    assert ckpt_sync.sync_journals(save, "r1", s3) == [0, 1]                 # rollout 2: no checkpoint 2 yet
+    assert sorted(s3.sizes("r1/journal")) == ["rollout_0.bin", "rollout_1.bin"]
+    assert not (save / "journal" / "trained" / "rollout_0.bin").exists()    # in S3: off the disk
+    assert (save / "journal" / "rollout_1.bin").exists()                     # still the live journal: kept
+    journal.prune(save / "journal", keep_from=2)
+    assert ckpt_sync.sync_journals(save, "r1", s3) == []                    # nothing twice ...
+    assert not (save / "journal" / "trained" / "rollout_1.bin").exists()    # ... and the moved copy is cleaned up
+
+
+def test_an_unverified_journal_upload_is_kept_and_retried(tmp_path):
+    from grpo import journal
+    save = setup_run(tmp_path, ks=(0,))
+    journal.Journal(save / "journal", 0, "ckpt:w").close()
+    journal.prune(save / "journal", keep_from=1)
+    ckpt_sync.sync_once(save, "r1", FakeS3(tmp_path / "s3"))
+    logs = []
+    assert ckpt_sync.sync_journals(save, "r1", FakeS3(tmp_path / "s3", drop="rollout_0.bin"), logs.append) == []
+    assert "not verified" in logs[0] and (save / "journal" / "trained" / "rollout_0.bin").exists()
+    assert ckpt_sync.sync_journals(save, "r1", FakeS3(tmp_path / "s3")) == [0]
+
+
+def test_a_marker_left_by_a_discarded_checkpoint_of_the_same_number_does_not_block_the_upload(tmp_path):
+    """gen 2, 11-20: step 6 was discarded after iter 5 had gone up; this account can't delete S3 objects, so the old
+    S3_COMPLETE stayed, and the rerun's iter 5 (and every later one) never verified."""
+    save = setup_run(tmp_path, ks=(0, 1))
+    s3 = FakeS3(tmp_path / "s3")
+    s3.put_text("r1/iter_0000000/S3_COMPLETE", '{"old": true}')
+    assert ckpt_sync.sync_once(save, "r1", s3, keep=5) == [0, 1]
+    assert json.loads(s3.get_text("r1/iter_0000000/S3_COMPLETE")) != {"old": True}     # rewritten for this upload
+
+
+def test_a_journal_the_sync_cant_delete_stays_on_disk_and_the_next_ones_still_go_up(tmp_path, monkeypatch):
+    from grpo import journal
+    save = setup_run(tmp_path, ks=(0, 1))
+    for k in range(2):
+        journal.Journal(save / "journal", k, "ckpt:w").close()
+    journal.prune(save / "journal", keep_from=2)                             # both trained: in trained/
+    s3 = FakeS3(tmp_path / "s3")
+    ckpt_sync.sync_once(save, "r1", s3, keep=5)
+    real = Path.unlink
+
+    def root_owned(self, *a, **kw):
+        if self.parent.name == "trained":
+            raise PermissionError(13, "Permission denied")
+        return real(self, *a, **kw)
+
+    monkeypatch.setattr(Path, "unlink", root_owned)
+    logs = []
+    assert ckpt_sync.sync_journals(save, "r1", s3, logs.append) == [0, 1]
+    assert (save / "journal" / "trained" / "rollout_0.bin").exists() and any("left on disk" in m for m in logs)
+    assert ckpt_sync.sync_journals(save, "r1", s3, logs.append) == []        # nothing twice, no new error

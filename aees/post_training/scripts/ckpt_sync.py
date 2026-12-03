@@ -9,6 +9,8 @@ newest checkpoint marked S3_COMPLETE (--restore). Upload layout under <dest>/<ru
   iter_<k>/adapter/...        the checkpoint (adapter shards, training state, COMPLETE.json)
   rollout/<k>/...             Miles' rollout side (data cursor)
   fingerprint.json            the run's config and data fingerprint (run_state.py)
+  journal/rollout_<k>.bin     rollout k's journal (grpo/journal.py) once iter_<k> is verified: every trial's sample,
+                              the exact token stream with thinking, loss mask and log-probs (next generation's SFT data)
   iter_<k>/S3_COMPLETE        written last: the COMPLETE.json the upload was verified against
 
   python3 scripts/ckpt_sync.py --save-dir /data/ckpt/<run> --dest s3://aees-grpo-backups-611728564241 --run <run>
@@ -23,8 +25,16 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 from grpo import run_state  # noqa: E402
+from grpo.journal import TRAINED  # noqa: E402
 
 DONE = "uploaded.json"                                  # local record of the iterations verified in S3
+MARKER = "S3_COMPLETE"
+
+
+def remote_sizes(s3, key: str) -> dict[str, int]:
+    """S3's files under key without the S3_COMPLETE marker: a checkpoint rerun under the same number (a discarded
+    step) finds the old one's marker there, which this account can't delete; the verified upload rewrites it."""
+    return {n: v for n, v in s3.sizes(key).items() if n != MARKER}
 
 
 class S3:
@@ -100,11 +110,12 @@ def sync_once(save_dir: Path, run: str, s3, keep: int = 3, world_size: int | Non
             ok = ok and s3.upload_file(fp, f"{run}/{run_state.FINGERPRINT}")
         if (env := save_dir.parent / f"{run}.env").is_file():          # the run's settings, for a replacement node
             ok = ok and s3.upload_file(env, f"{run}/{run}.env")
-        ok = ok and s3.sizes(f"{run}/iter_{k:07d}") == local_sizes(it) and s3.sizes(f"{run}/rollout/{k}") == local_sizes(ro)
+        ok = ok and remote_sizes(s3, f"{run}/iter_{k:07d}") == local_sizes(it) \
+            and remote_sizes(s3, f"{run}/rollout/{k}") == local_sizes(ro)
         if not ok:
             log(f"iter {k}: upload not verified, retrying next pass")
             break                                        # keep S3_COMPLETE markers in order
-        s3.put_text(f"{run}/iter_{k:07d}/S3_COMPLETE", json.dumps(record, sort_keys=True))
+        s3.put_text(f"{run}/iter_{k:07d}/{MARKER}", json.dumps(record, sort_keys=True))
         done.add(k)
         run_state.atomic_write(done_path, json.dumps(sorted(done)))
         uploaded.append(k)
@@ -114,6 +125,50 @@ def sync_once(save_dir: Path, run: str, s3, keep: int = 3, world_size: int | Non
         if k in done:                                    # never delete a checkpoint S3 doesn't have
             shutil.rmtree(save_dir / f"iter_{k:07d}", ignore_errors=True)
             shutil.rmtree(run_state.rollout_dir(save_dir, k), ignore_errors=True)
+    return uploaded
+
+
+JOURNALS_DONE = "journals_uploaded.json"              # local record of the journals verified in S3
+_kept: set[Path] = set()                                # journals in S3 this process can't delete (logged once)
+
+
+def drop_uploaded(p: Path, log=print) -> None:
+    """Delete a trained journal that is verified in S3. The trainer's container writes journal/ as root, so this may
+    not be allowed: the file then stays on disk (a few hundred MB per run) and the uploads go on."""
+    try:
+        p.unlink()
+    except PermissionError:
+        if p not in _kept:
+            _kept.add(p)
+            log(f"{p.name}: in S3, left on disk (owned by root)")
+
+
+def sync_journals(save_dir: Path, run: str, s3, log=print) -> list[int]:
+    """Upload rollout k's journal once checkpoint k (trained on it) is verified in S3, and check its size there. A
+    journal already moved to journal/trained/ (grpo/journal.py prune) is deleted locally after that. Returns the
+    rollouts uploaded this call."""
+    save_dir = Path(save_dir)
+    ckpts = set(json.loads((save_dir / DONE).read_text())) if (save_dir / DONE).is_file() else set()
+    done_path = save_dir / JOURNALS_DONE
+    done = set(json.loads(done_path.read_text())) if done_path.is_file() else set()
+    jdir = save_dir / "journal"
+    uploaded = []
+    number = lambda p: int(p.name[len("rollout_"):-len(".bin")])
+    for p in sorted([*jdir.glob("rollout_*.bin"), *(jdir / TRAINED).glob("rollout_*.bin")], key=number):
+        k = number(p)
+        if k in done or k not in ckpts:
+            if k in done and p.parent.name == TRAINED:
+                drop_uploaded(p, log)
+            continue
+        if not (s3.upload_file(p, f"{run}/journal/{p.name}") and s3.sizes(f"{run}/journal").get(p.name) == p.stat().st_size):
+            log(f"journal {k}: upload not verified, retrying next pass")
+            continue
+        done.add(k)
+        run_state.atomic_write(done_path, json.dumps(sorted(done)))
+        uploaded.append(k)
+        log(f"journal {k}: in S3 and verified")
+        if p.parent.name == TRAINED:
+            drop_uploaded(p, log)
     return uploaded
 
 
@@ -171,6 +226,7 @@ def main(argv=None):
     while True:
         try:
             sync_once(a.save_dir, a.run, s3, a.keep, a.world_size, log)
+            sync_journals(a.save_dir, a.run, s3, log)
         except Exception as e:                           # one bad pass must not stop the uploads
             log(f"pass failed: {e!r}")
         if a.once:

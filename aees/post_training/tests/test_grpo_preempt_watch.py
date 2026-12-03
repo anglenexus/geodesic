@@ -37,7 +37,7 @@ class FakeNode:
     def __init__(self, polls, start_ok=True, launch_ok=True, recreate=(False, "no cmd")):
         self.polls, self.actions, self.events = list(polls), [], []
         self.start_ok, self.launch_ok, self.recreate_result = start_ok, launch_ok, recreate
-        self.args = SimpleNamespace(run="r1", max_failures=3, max_crash_relaunches=2)
+        self.args = SimpleNamespace(run="r1", max_failures=3, max_crash_relaunches=2, keep_node=False)
         self.cur = None
 
     def state(self):
@@ -65,6 +65,10 @@ class FakeNode:
     def delete(self):
         self.actions.append("delete")
         return True
+
+    def stop(self):
+        self.actions.append("stop")
+        return True, ""
 
     def record(self, kind, message, state):
         self.events.append(kind)
@@ -125,3 +129,10 @@ def test_gone_node_without_recreate_command_gives_up():
     node = FakeNode([gone] * 4)
     assert drive(node)[-1] == "review"
     assert node.actions == ["recreate"] * 3
+
+
+def test_keep_node_stops_instead_of_deleting_when_done():
+    """Gen 2's GRPO on Node B: the disk stays for later stages (aees/reward GENERATIONS.md)."""
+    node = FakeNode([("RUNNING", ["BACKUP_OK"], True, 9000, 0)])
+    node.args.keep_node = True
+    assert drive(node) == ["done"] and node.actions == ["stop"] and node.events == ["done"]
