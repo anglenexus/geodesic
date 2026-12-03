@@ -42,7 +42,7 @@ def test_h100x8_profile():
     assert flag(grpo, "--sglang-max-running-requests") == "16"
     assert flag(grpo, "--sglang-mem-fraction-static") == "0.85"
     assert flag(grpo, "--apply-chat-template-kwargs") == '{"enable_thinking": true, "preserve_thinking": true}'
-    assert flag(grpo, "--rollout-temperature") == "0.7" and flag(grpo, "--rollout-top-p") == "0.95"   # the eval's (11-19)
+    assert flag(grpo, "--rollout-temperature") == "1.0" and flag(grpo, "--rollout-top-p") == "0.95"   # T 1 as in SFT; top_p in SGLang only
     assert flag(grpo, "--rollout-batch-size") == "20" and flag(grpo, "--n-samples-per-prompt") == "8"
     assert flag(grpo, "--global-batch-size") == "160"
     assert a["LORA_ARGS"][:6] == ["--lora-rank", "64", "--lora-alpha", "64", "--lora-dropout", "0.0"]
