@@ -94,7 +94,7 @@ def main() -> None:
     p.add_argument("--model", required=True, help="model string as stored in the ledger, e.g. hosted_vllm/qwen3.5-27b")
     p.add_argument("--tasks", type=Path, required=True, help="file with one task name per line")
     p.add_argument("--out", type=Path, required=True)
-    p.add_argument("--max-tokens", type=int, default=49152, help="drop pieces longer than this (D10: 48k)")
+    p.add_argument("--max-tokens", type=int, default=65536, help="drop pieces longer than this (65k)")
     args = p.parse_args()
 
     tasks = set(args.tasks.read_text().split())

@@ -1,0 +1,214 @@
+diff --git a/miles/backends/megatron_utils/aux_q.py b/miles/backends/megatron_utils/aux_q.py
+index fe9a9809ea..b1ea815eab 100644
+--- a/miles/backends/megatron_utils/aux_q.py
++++ b/miles/backends/megatron_utils/aux_q.py
+@@ -28,16 +28,21 @@ import torch
+ 
+ def aq_rows(z_pi: torch.Tensor, h_q: torch.Tensor, weight: torch.Tensor, targets: torch.Tensor,
+             temperature: float = 1.0, vocab: int | None = None, chunk: int = 1024, *, vocab_start: int = 0,
+-            reduce=None) -> torch.Tensor:
++            reduce=None, policy_hidden: bool = False) -> torch.Tensor:
+     """A^Q for R rows: z_pi (R, Vl) policy logits for vocabulary entries [vocab_start, vocab_start + Vl), h_q (R, H)
+     teacher hidden states, weight (Vl, H) the same rows of the output layer, targets (R,) global token ids; entries at
+     or past `vocab` (padding) are left out. reduce(t, op) returns t summed ('sum') or maxed ('max') over the ranks that
+-    hold the other vocabulary slices (None: this shard is the whole vocabulary). fp32, in chunks of rows."""
++    hold the other vocabulary slices (None: this shard is the whole vocabulary). fp32, in chunks of rows.
++    policy_hidden (--logits-chunk-size): z_pi is the policy's output-layer input (R, H) instead of its logits; each
++    chunk's logits are made here as the output layer makes them (the weight's dtype, then fp32)."""
+     reduce = reduce or (lambda t, op: t)
+     keep = weight.shape[0] if vocab is None else max(0, min(weight.shape[0], vocab - vocab_start))
+     out = []
+     for i in range(0, targets.shape[0], chunk):
+-        zp = z_pi[i:i + chunk, :keep].float() / temperature
++        if policy_hidden:
++            zp = torch.nn.functional.linear(z_pi[i:i + chunk].to(weight.dtype), weight[:keep]).float() / temperature
++        else:
++            zp = z_pi[i:i + chunk, :keep].float() / temperature
+         zq = (h_q[i:i + chunk] @ weight[:keep].T).float()
+         rows = zp.shape[0]
+         m = reduce(zp.max(-1).values if keep else zp.new_full((rows,), float("-inf")), "max")
+@@ -74,12 +79,16 @@ def _all_reduce(group):
+ 
+ def per_sample(logits, aux_hidden, aux_weight, *, args, unconcat_tokens, total_lengths, response_lengths,
+                max_seq_lens=None) -> list[torch.Tensor]:
+-    """A^Q on each sample's response rows, sliced exactly as the log-probs are (get_responses on both tensors)."""
++    """A^Q on each sample's response rows, sliced exactly as the log-probs are (get_responses on both tensors).
++    With --logits-chunk-size the model output is the output layer's input, so `logits` holds hidden states [.., H]."""
+     from miles.backends.training_utils.loss.hub.logit_processors import get_responses
+ 
+     size, rank, group = _tp()
+-    assert logits.shape[-1] == aux_weight.shape[0], f"logits {tuple(logits.shape)} vs weight {tuple(aux_weight.shape)}"
+-    tp_kw = dict(vocab_start=rank * aux_weight.shape[0], reduce=_all_reduce(group) if size > 1 else None)
++    hidden = getattr(args, "logits_chunk_size", 0) > 0
++    width = aux_weight.shape[1] if hidden else aux_weight.shape[0]
++    assert logits.shape[-1] == width, f"logits {tuple(logits.shape)} vs weight {tuple(aux_weight.shape)}"
++    tp_kw = dict(vocab_start=rank * aux_weight.shape[0], reduce=_all_reduce(group) if size > 1 else None,
++                 policy_hidden=hidden)
+     kw = dict(args=args, unconcat_tokens=unconcat_tokens, total_lengths=total_lengths,
+               response_lengths=response_lengths, max_seq_lens=max_seq_lens)
+     out = []
+diff --git a/miles/backends/megatron_utils/chunked_logits.py b/miles/backends/megatron_utils/chunked_logits.py
+new file mode 100644
+index 0000000000..4c439d53ba
+--- /dev/null
++++ b/miles/backends/megatron_utils/chunked_logits.py
+@@ -0,0 +1,70 @@
++"""--logits-chunk-size N (aees): the policy's output layer runs N response rows at a time inside the log-prob op,
++instead of over every token of the packed pass at once.
++
++Without it, a 65,536-token pass makes the full logits on every rank (65,536 x V/tp, 8.1 GB in bf16 at TP4 for
++Qwen3.6's 248,320 entries) and the fused log-prob op overwrites them with their gradient in backward. With it, the
++output layer returns its input instead (gathered back to the full sequence under sequence parallel, as the layer
++itself would gather it), and the log-prob op computes logits = h·Wᵀ chunk by chunk under activation checkpointing:
++forward keeps only each chunk's rows of h, backward recomputes one chunk's logits at a time. Prompt rows, which no
++loss reads, get no logits at all. The arithmetic per row is the same matmul and the same fused op.
++
++Supported: --log-probs-backend fused, context parallel 1, the native GPTModel provider, losses that read the model
++output only through get_log_probs_and_entropy (policy_loss); arguments.py enforces it.
++"""
++import torch
++from torch.utils.checkpoint import checkpoint
++
++# The weight the output layer was last called with (Megatron passes the embedding when the model ties them): the
++# log-prob op reads it to make each chunk's logits. One policy model per process (PP = 1).
++_OUTPUT = {}
++
++
++def install(model, config) -> None:
++    """Make model.output_layer return its input, gathered to the full sequence like the layer's own input; the
++    module, its weight and its state-dict keys stay as they are."""
++    from megatron.core import tensor_parallel
++
++    layer = model.output_layer
++    assert getattr(layer, "bias", None) is None, "--logits-chunk-size: the output layer has a bias"
++
++    def forward(input_, weight=None, runtime_gather_output=None, **kwargs):
++        assert not runtime_gather_output, "--logits-chunk-size: the output layer must keep its vocabulary split"
++        _OUTPUT["weight"] = layer.weight if weight is None else weight
++        if config.sequence_parallel:     # backward: reduce-scatter, the sum over the vocabulary shards
++            input_ = tensor_parallel.gather_from_sequence_parallel_region(input_, tensor_parallel_output_grad=True)
++        elif config.tensor_model_parallel_size > 1:   # backward: all-reduce
++            input_ = tensor_parallel.copy_to_tensor_model_parallel_region(input_)
++        return input_, None
++
++    layer.forward = forward
++
++
++def output_weight() -> torch.Tensor:
++    assert "weight" in _OUTPUT, "--logits-chunk-size: the output layer was not called (chunked_logits.install)"
++    return _OUTPUT["weight"]
++
++
++def log_probs_and_entropy(flat_h: torch.Tensor, rows: torch.Tensor, targets: torch.Tensor, weight: torch.Tensor,
++                          chunk: int, op, **op_kwargs):
++    """Per-row log-probs (and entropy, or None) of the rows `rows` of the output layer's input `flat_h` [T, H],
++    `chunk` rows at a time. op(logits, rows, targets, **op_kwargs) -> (log_probs, entropy) is the fused op, called on
++    each chunk's logits [C, V/tp]. When the model output was upcast to fp32 (forward-only passes), each chunk's
++    logits are upcast too: the matmul runs in the weight's dtype either way, as in the output layer."""
++    fp32 = flat_h.dtype == torch.float32
++
++    def run(h, t):
++        logits = torch.nn.functional.linear(h.to(weight.dtype), weight)
++        if fp32:
++            logits = logits.float()
++        return op(logits, torch.arange(logits.size(0), device=logits.device), t, **op_kwargs)
++
++    log_probs, entropy = [], []
++    for i in range(0, rows.numel(), chunk):
++        h = flat_h.index_select(0, rows[i:i + chunk])
++        t = targets[i:i + chunk]
++        lp, ent = checkpoint(run, h, t, use_reentrant=False) if torch.is_grad_enabled() else run(h, t)
++        log_probs.append(lp)
++        entropy.append(ent)
++    if not log_probs:
++        return flat_h.new_zeros(0, dtype=torch.float32), None
++    return torch.cat(log_probs), (None if entropy[0] is None else torch.cat(entropy))
+diff --git a/miles/backends/megatron_utils/model_provider.py b/miles/backends/megatron_utils/model_provider.py
+index a65a6470c2..c635412b3f 100644
+--- a/miles/backends/megatron_utils/model_provider.py
++++ b/miles/backends/megatron_utils/model_provider.py
+@@ -338,6 +338,11 @@ def get_model_provider_func(
+ 
+         _maybe_freeze_native_dsa_indexer(args, model)
+ 
++        if post_process and role == "actor" and getattr(args, "logits_chunk_size", 0) > 0:
++            from miles.backends.megatron_utils import chunked_logits
++
++            chunked_logits.install(model, config)   # logits per chunk inside the log-prob op
++
+         if post_process and role == "critic":
+             model.output_layer = LinearForLastLayer(input_size=config.hidden_size, output_size=1, config=config)
+ 
+diff --git a/miles/backends/training_utils/loss/hub/logit_processors.py b/miles/backends/training_utils/loss/hub/logit_processors.py
+index 67aec56a03..71932d72dc 100644
+--- a/miles/backends/training_utils/loss/hub/logit_processors.py
++++ b/miles/backends/training_utils/loss/hub/logit_processors.py
+@@ -339,10 +339,7 @@ def _fused_log_probs_and_entropy(
+     # from pinned memory the copy queues behind the model forward instead of waiting for it to finish
+     rows = torch.cat([torch.arange(row_start, row_end) for row_start, row_end in row_ranges])
+     rows = rows.pin_memory().to(device, non_blocking=True)
+-    log_probs, entropy = fused_log_probs_and_entropy(
+-        flat_logits,
+-        rows,
+-        torch.cat(targets).to(device),
++    op_kwargs = dict(
+         tp_group=get_parallel_state().tp.group,
+         vocab_size=getattr(args, "vocab_size", None),  # a Megatron flag; other backends' logits are unpadded
+         temperature=args.rollout_temperature,
+@@ -351,6 +348,16 @@ def _fused_log_probs_and_entropy(
+         # the checkpointed loss replays its forward on these logits during backward
+         inplace_backward=not args.recompute_loss_function,
+     )
++    if getattr(args, "logits_chunk_size", 0) > 0:
++        # the model returned the output layer's input; logits are made per chunk (megatron_utils/chunked_logits.py)
++        from miles.backends.megatron_utils import chunked_logits
++
++        log_probs, entropy = chunked_logits.log_probs_and_entropy(
++            flat_logits, rows, torch.cat(targets).to(device), chunked_logits.output_weight(), args.logits_chunk_size,
++            fused_log_probs_and_entropy, **op_kwargs,
++        )
++    else:
++        log_probs, entropy = fused_log_probs_and_entropy(flat_logits, rows, torch.cat(targets).to(device), **op_kwargs)
+     res = {"log_probs": list(log_probs.split(lengths))}
+     if with_entropy:
+         res["entropy"] = list(entropy.split(lengths))
+diff --git a/miles/utils/arguments.py b/miles/utils/arguments.py
+index 4e9b5e4630..fb929b4233 100644
+--- a/miles/utils/arguments.py
++++ b/miles/utils/arguments.py
+@@ -608,6 +608,16 @@ def get_miles_extra_args_provider(add_custom_arguments=None):
+             parser.add_argument(
+                 "--log-probs-chunk-size", type=int, default=-1, help="Chunk size to compute log probs to save memory"
+             )
++            parser.add_argument(
++                "--logits-chunk-size",
++                type=int,
++                default=0,
++                help=(
++                    "Make the policy's logits this many response rows at a time inside the fused log-prob op, "
++                    "under activation checkpointing, instead of for the whole packed pass at once "
++                    "(megatron_utils/chunked_logits.py). 0: off."
++                ),
++            )
+             parser.add_argument(
+                 "--log-probs-backend",
+                 type=str,
+@@ -3669,6 +3679,18 @@ def miles_validate_args(args):
+                 "please make sure it is a valid megatron checkpoint directory."
+             )
+ 
++    if getattr(args, "logits_chunk_size", 0) > 0:
++        if args.log_probs_backend != "fused" or args.loss_type != "policy_loss":
++            raise ValueError("--logits-chunk-size needs --log-probs-backend fused and --loss-type policy_loss.")
++        if args.context_parallel_size != 1 or args.pipeline_model_parallel_size != 1:
++            raise ValueError("--logits-chunk-size supports context parallel 1 and PP = 1 only.")
++        if args.megatron_to_hf_mode == "bridge" or getattr(args, "custom_model_provider_path", None):
++            raise ValueError("--logits-chunk-size supports Miles' own GPTModel provider only.")
++        if (args.use_opd and args.opd_baseline != "exact") or args.true_on_policy_mode or args.advantage_estimator == "ppo":
++            raise ValueError("--logits-chunk-size: OPD other than --opd-baseline exact (the auxiliary reward, whose A^Q "
++                             "makes its own logits from hidden states), true-on-policy and the critic read the full "
++                             "logits; not supported.")
++
+     # Validate on-policy distillation (OPD) arguments
+     if args.use_opd:
+         if args.opd_type is None:

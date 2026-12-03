@@ -279,7 +279,7 @@ index c84d2fe1e6..67aec56a03 100644
  
  
 diff --git a/miles/backends/training_utils/loss/hub/opd.py b/miles/backends/training_utils/loss/hub/opd.py
-index 2635604bcc..70d88848d5 100644
+index 2635604bcc..7fa932c90e 100644
 --- a/miles/backends/training_utils/loss/hub/opd.py
 +++ b/miles/backends/training_utils/loss/hub/opd.py
 @@ -31,6 +31,9 @@ def apply_opd_kl_to_advantages(
@@ -292,7 +292,7 @@ index 2635604bcc..70d88848d5 100644
      if precomputed_reverse_kls is not None:
          if len(advantages) != len(precomputed_reverse_kls):
              raise ValueError(
-@@ -92,3 +95,63 @@ def apply_opd_kl_to_advantages(
+@@ -92,3 +95,64 @@ def apply_opd_kl_to_advantages(
  
      # Store reverse KL for logging.
      rollout_data["opd_reverse_kl"] = reverse_kls
@@ -307,31 +307,32 @@ index 2635604bcc..70d88848d5 100644
 +    """--opd-baseline exact: advantages += opd_kl_coef * A^Q per response token, A^Q = Q(s, x) − Σ_a π(a|s)·Q(s, a)
 +    from the teacher's raw logits and the policy's distribution (megatron_utils/aux_q.py, rollout_data["aux_q"]).
 +    No entropy term. The sampled-token reverse KL (student_logp − teacher_logp) is still stored for logging.
-+    --opd-aux-reply-only: A^Q is added on reply tokens only, not on the thinking before each turn's </think>."""
++    A^Q is added on generated tokens only (loss mask 1: thinking and reply), never on tool or terminal output.
++    --opd-aux-reply-only: on reply tokens only, not on the thinking before each turn's </think>."""
 +    aux_q = rollout_data.get("aux_q")
 +    teacher_log_probs = rollout_data.get("teacher_log_probs")
 +    if aux_q is None or teacher_log_probs is None:
 +        raise ValueError("--opd-baseline exact needs aux_q and teacher_log_probs (teacher pass, then policy pass).")
 +    if not (len(advantages) == len(aux_q) == len(student_log_probs) == len(teacher_log_probs)):
 +        raise ValueError(f"OPD length mismatch: advantages={len(advantages)}, aux_q={len(aux_q)}.")
-+    reply_masks = None
-+    if getattr(args, "opd_aux_reply_only", False):
-+        # Built on the whole response, then cut to this rank's rows the way the loss masks are (identity at CP 1).
-+        from miles.backends.training_utils.data.context_parallel import get_local_response_loss_masks
++    # Built on the whole response, then cut to this rank's rows the way the loss masks are (identity at CP 1).
++    from miles.backends.training_utils.data.context_parallel import get_local_response_loss_masks
 +
-+        response_lengths = rollout_data["response_lengths"]
++    response_lengths = rollout_data["response_lengths"]
++    if getattr(args, "opd_aux_reply_only", False):
 +        full = [aux_reply_mask(torch.as_tensor(rollout_data["tokens"][i])[-response_lengths[i]:],
 +                               rollout_data["loss_masks"][i], args.opd_think_end_token_id)
 +                for i in range(len(advantages))]
-+        reply_masks = get_local_response_loss_masks(rollout_data["total_lengths"], response_lengths, full,
-+                                                    args.qkv_format, rollout_data.get("max_seq_lens"))
++    else:
++        full = [torch.as_tensor(m).float() for m in rollout_data["loss_masks"]]
++    aux_masks = get_local_response_loss_masks(rollout_data["total_lengths"], response_lengths, full,
++                                              args.qkv_format, rollout_data.get("max_seq_lens"))
 +    reverse_kls = []
 +    for i, adv in enumerate(advantages):
 +        a = aux_q[i].detach().to(device=adv.device, dtype=adv.dtype)
 +        if a.shape != adv.shape:
 +            raise ValueError(f"OPD shape mismatch at sample {i}: advantages={tuple(adv.shape)}, aux_q={tuple(a.shape)}.")
-+        if reply_masks is not None:
-+            a = a * reply_masks[i].to(device=a.device, dtype=a.dtype)
++        a = a * aux_masks[i].to(device=a.device, dtype=a.dtype)
 +        advantages[i] = adv + args.opd_kl_coef * a
 +        reverse_kls.append(student_log_probs[i].detach() - teacher_log_probs[i].detach().to(adv.device))
 +    rollout_data["opd_reverse_kl"] = reverse_kls
