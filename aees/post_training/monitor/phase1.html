@@ -207,6 +207,12 @@ function refCell(v, tmax, nothink, max, fmt, title) {
   return td;
 }
 
+function ownCell(v, max, fmt, title) {                    // a bar with no reference ticks (no Tmax value exists)
+  const td = el("td", {class: "c"}, fmt(v), refBar(v, null, null, max));
+  hover(td, title, [[OURS, fmt(v), "this run"]]);
+  return td;
+}
+
 // ---- header and tiles ----
 function header(s, snap) {
   const st = s.step;
@@ -299,7 +305,8 @@ const COLS = [
   ["seqlen", "65k stops", t => t.seqlen], ["stopped_64", "64 calls", t => t.stopped_64],
   ["calls_median", "Calls (med)", t => t.calls_median], ["commands", "Commands", t => t.commands],
   ["output_tokens_median", "Out tokens (med)", t => t.output_tokens_median],
-  ["agent_min_median", "Agent min (med)", t => t.agent_min_median], ["interrupts", "120 s int", t => t.interrupts],
+  ["agent_min_median", "Agent min (med)", t => t.agent_min_median],
+  ["rollout_min_mean", "Rollout min (avg)", t => t.rollout_min_mean], ["interrupts", "120 s int", t => t.interrupts],
   ["tok_s_calls", "tok/s in calls", t => t.tok_s_calls], ["results", "Attempts", t => t.results.length]];
 
 function taskTable(s) {
@@ -323,7 +330,9 @@ function taskTable(s) {
     l + (sortKey === k ? (sortDir > 0 ? " ▲" : " ▼") : ""))));
   const tm = t => t.tmax || {}, mx = f => Math.max(1, ...s.tasks.flatMap(f).filter(v => v != null));
   const maxCalls = mx(t => [t.calls_median, tm(t).steps_median]), maxTok = mx(t => [t.output_tokens_median, tm(t).output_tokens_median]);
-  const maxMin = mx(t => [t.agent_min_median, tm(t).agent_min_median, t.limit_min]);
+  const maxMin = mx(t => [t.agent_min_median, tm(t).agent_min_median, t.limit_min, t.rollout_min_mean]);
+  const rolled = s.tasks.filter(t => t.rollout_n), rollN = rolled.reduce((a, t) => a + t.rollout_n, 0);
+  const rollAll = rollN ? rolled.reduce((a, t) => a + t.rollout_min_mean * t.rollout_n, 0) / rollN : null;
   const body = rows.map(t => {
     const T = tm(t), N = t.ours_nothink || {};
     const pass = el("td", {class: "c"}, t.scored ? `${t.passed}/${t.scored}` : "–", refBar(t.pass_rate, refRate(T), refRate(N), 1, 90));
@@ -344,6 +353,8 @@ function taskTable(s) {
       el("td", {}, t.trials_parsed ? t.commands : "–"),
       refCell(t.output_tokens_median, T.output_tokens_median, null, maxTok, v => num(v), `${t.task}: output tokens per trajectory (median)`),
       refCell(t.agent_min_median, T.agent_min_median, null, maxMin, v => num(v, 1), `${t.task}: agent minutes (median)`),
+      ownCell(t.rollout_min_mean, maxMin, v => num(v, 1),
+              `${t.task}: rollout minutes per trial (mean of ${t.rollout_n}; sandbox setup + agent + verifier)`),
       ints, el("td", {}, num(t.tok_s_calls, 1)),
       el("td", {style: "text-align:left"}, t.results.map((r, i) => { const d = el("span", {class: "dot",
         style: `background:${r === "pass" ? "var(--good)" : r === "timeout" ? "var(--warning)" : "var(--muted)"}`});
@@ -362,6 +373,7 @@ function taskTable(s) {
     el("td", {}, b.commands_total ?? "–"),
     refCell(b.output_tokens.median, (tmx.output_tokens_per_trial || {}).median, null, maxTok, v => num(v), "All tasks: output tokens (median)"),
     refCell(b.agent_min.median, (tmx.agent_min || {}).median, null, maxMin, v => num(v, 1), "All tasks: agent minutes (median)"),
+    ownCell(rollAll, maxMin, v => num(v, 1), `All tasks: rollout minutes per trial (mean of ${rollN})`),
     el("td", {}, b.interrupts), el("td", {}, num(b.tok_s_calls, 1)), el("td"));
   $("tasks").className = many ? "scroll tall" : "scroll";
   $("tasks").replaceChildren(el("table", {}, el("thead", {}, head), el("tbody", {}, body), el("tfoot", {}, foot)));

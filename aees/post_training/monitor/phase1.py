@@ -48,6 +48,7 @@ import math
 import os
 import statistics
 import subprocess
+import sys
 import threading
 import time
 import urllib.request
@@ -55,6 +56,9 @@ from collections import deque
 from datetime import datetime
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+from grpo.infra_filter import infra_cause  # noqa: E402  the trainer's rule for which attempts are left out
 
 HERE = Path(__file__).resolve().parent                 # post_training/monitor
 PORT = 8771
@@ -129,9 +133,39 @@ def jsonl_rows(path: Path) -> list[dict]:
     return rows
 
 
+def attach_folders(rows: list[dict], folders: list[dict]) -> None:
+    """Each dispatcher row gets its trial folder's context stop and exception (type and message), which the row
+    itself doesn't carry: the folder of the same task whose trial started closest to the row's start, within the
+    row's span (the agent server starts the trial when the dispatcher sends it). Rows without a folder get nothing."""
+    free: dict[str, list[dict]] = {}
+    for f in folders:
+        if f.get("trial_start"):
+            free.setdefault(f["task"], []).append(f)
+    for r in sorted(rows, key=lambda r: r.get("start") or 0):
+        start = r.get("start")
+        if not start:
+            continue
+        cands = [f for f in free.get(r.get("task"), []) if start - 5 <= f["trial_start"] <= (r.get("end") or start) + 5]
+        if cands:
+            f = min(cands, key=lambda f: abs(f["trial_start"] - start))
+            free[r["task"]].remove(f)
+            r.update(context_stop=bool(f.get("context_stop")), exception=f.get("exception"),
+                     exception_message=f.get("exception_message"))
+
+
+def infra(row: dict) -> str | None:
+    """Why a finished trial is an infrastructure failure, or None: its reward stands. grpo/infra_filter.py's rule,
+    the one the trainer applies, on the row's exit status and the exception attach_folders() gave it (or the
+    driver's agent_metrics)."""
+    metrics = dict(row.get("agent_metrics") or {})
+    if row.get("exception") is not None:
+        metrics.update(exception_type=row["exception"], exception_message=row.get("exception_message") or "")
+    return infra_cause({"exit_status": row.get("exit_status"), "agent_metrics": metrics})
+
+
 def is_infra(row: dict) -> bool:
-    """"Error: ..." exit statuses are the driver's, dispatcher's or agent server's failures, not the model's."""
-    return str(row.get("exit_status") or "").startswith("Error")
+    """Not the model's failure: the driver, dispatcher, agent server or sandbox failed (infra())."""
+    return infra(row) is not None
 
 
 def passed(row: dict) -> bool:
@@ -193,6 +227,7 @@ def trajectory_stats(steps: list, start: float | None = None) -> dict:
     time (Terminus-2 logs a step after its commands ran). model_s/cmd_s are None when no agent step has a usable gap."""
     calls, prompt, comp, call_tokens, commands, interrupts = 0, 0, 0, [], 0, 0
     model_s, cmd_s, timed, prev = 0.0, 0.0, False, start
+    thinking, parse_errors, inline_think = 0, 0, 0
     for s in steps if isinstance(steps, list) else []:
         if not isinstance(s, dict):
             continue
@@ -204,6 +239,10 @@ def trajectory_stats(steps: list, start: float | None = None) -> dict:
             prev = max(prev or 0, ts or 0) or None     # time only moves forward from the agent's start
             continue
         calls += 1
+        thinking += bool(str(s.get("reasoning_content") or "").strip())
+        if s.get("tool_calls") is None:                  # recorded raw: terminus-2 could not parse the reply
+            parse_errors += 1
+            inline_think += "</think>" in str(s.get("message") or "")   # thinking left in the reply (no parser)
         m = literal(s.get("metrics"))
         if isinstance(m, dict):
             p, c = m.get("prompt_tokens"), m.get("completion_tokens")
@@ -225,15 +264,19 @@ def trajectory_stats(steps: list, start: float | None = None) -> dict:
         prev = max(prev or 0, ts or 0) or None
     return {"calls": calls, "prompt_tokens": prompt, "completion_tokens": comp, "call_tokens": call_tokens,
             "commands": commands, "interrupts": interrupts,
-            "model_s": model_s if timed else None, "cmd_s": cmd_s if timed else None}
+            "model_s": model_s if timed else None, "cmd_s": cmd_s if timed else None,
+            "thinking_calls": thinking, "parse_errors": parse_errors, "inline_think": inline_think}
 
 
 def trial_folder(folder: Path) -> dict:
-    """One trial folder -> {"folder", "task", "finished", "reward", "exception", "start", "end", "agent_min",
-    "other_s", **trajectory_stats}. other_s = agent time - model-call time - command time (setup, parsing, gaps).
+    """One trial folder -> {"folder", "task", "finished", "reward", "exception", "exception_message", "trial_start",
+    "start", "end", "agent_min",
+    "trial_min", "other_s", **trajectory_stats}. trial_min = the whole trial (sandbox setup, agent, verifier): the
+    rollout time a slot is held. other_s = agent time - model-call time - command time (setup, parsing, gaps).
     Missing or half-synced files give what's there (a running trial: finished False)."""
     row = {"folder": folder.name, "task": folder.name.split("__")[0], "finished": False, "reward": None,
-           "exception": None, "start": None, "end": None, "agent_min": None}
+           "exception": None, "exception_message": None, "trial_start": None, "start": None, "end": None,
+           "agent_min": None, "trial_min": None}
     try:
         r = json.loads((folder / "result.json").read_text())
     except (OSError, ValueError):
@@ -241,11 +284,16 @@ def trial_folder(folder: Path) -> dict:
     if isinstance(r, dict):
         row["task"] = str(r.get("task_name") or row["task"]).split("/")[-1]
         row["exception"] = (r.get("exception_info") or {}).get("exception_type")
+        row["exception_message"] = ((r.get("exception_info") or {}).get("exception_message") or "")[:500] or None
         row["reward"] = ((r.get("verifier_result") or {}).get("rewards") or {}).get("reward")
         ae = r.get("agent_execution") or {}
         row["start"], row["end"] = _unix(ae.get("started_at")), _unix(ae.get("finished_at"))
         if row["start"] and row["end"]:
             row["agent_min"] = (row["end"] - row["start"]) / 60
+        t0, t1 = _unix(r.get("started_at")), _unix(r.get("finished_at"))
+        row["trial_start"] = t0
+        if t0 and t1:
+            row["trial_min"] = (t1 - t0) / 60
         row["finished"] = bool(r.get("finished_at") or r.get("verifier_result") or r.get("exception_info"))
     try:
         traj = json.loads((folder / "agent" / "trajectory.json").read_text())
@@ -338,16 +386,16 @@ def progress(rows: list[dict], live: dict | None, planned: int, now: float) -> d
 
 
 def outcomes(rows: list[dict]) -> dict:
-    """Counts by exit status; "Error: ..." statuses are infrastructure errors, listed apart and not scored."""
-    model, infra = {}, {}
+    """Counts by exit status; infrastructure failures (infra()) are listed apart, by cause, and not scored."""
+    model, infra_ = {}, {}
     for r in rows:
-        status = str(r.get("exit_status") or "unknown")
-        side = infra if is_infra(r) else model
-        side[status] = side.get(status, 0) + 1
+        cause = infra(r)
+        side, key = (infra_, cause) if cause else (model, str(r.get("exit_status") or "unknown"))
+        side[key] = side.get(key, 0) + 1
     scored = [r for r in rows if not is_infra(r)]
     return {"by_status": dict(sorted(model.items(), key=lambda kv: -kv[1])),
-            "infra": dict(sorted(infra.items(), key=lambda kv: -kv[1])),
-            "scored": len(scored), "infra_total": sum(infra.values()),
+            "infra": dict(sorted(infra_.items(), key=lambda kv: -kv[1])),
+            "scored": len(scored), "infra_total": sum(infra_.values()),
             "passed": sum(passed(r) for r in scored),
             "passed_by_status": {s: sum(passed(r) for r in scored if str(r.get("exit_status")) == s) for s in model}}
 
@@ -413,6 +461,8 @@ def per_task(rows: list[dict], folders: list[dict], reference: dict) -> list[dic
             "calls_median": quantile([f["calls"] for f in fs], 0.5),
             "interrupts": sum(f["interrupts"] for f in fs),
             "agent_min_median": quantile([f["agent_min"] for f in fs], 0.5),
+            "rollout_min_mean": describe([f["trial_min"] for f in fs])["mean"],
+            "rollout_n": sum(f["trial_min"] is not None for f in fs),
             "commands": sum(f["commands"] for f in fs), "calls_mean": describe([f["calls"] for f in fs])["mean"],
             "output_tokens_median": quantile([f["completion_tokens"] for f in fs], 0.5),
             **tok_rates(fs), "tmax": ref.get("tmax"), "ours_nothink": ref.get("ours_nothink")})
@@ -482,6 +532,10 @@ def behaviour(folders: list[dict]) -> dict:
             "interrupts": sum(f["interrupts"] for f in fs),
             "hit_64": rate(sum(f["calls"] >= MAX_CALLS for f in fs), len(fs)),
             "truncated_calls": sum(f.get("truncated", 0) for f in fs),
+            # every call should carry its thinking (reasoning parser on); parse errors cost the agent a turn
+            "thinking_recorded": rate(sum(f.get("thinking_calls", 0) for f in fs), sum(f["calls"] for f in fs)),
+            "parse_error_rate": rate(sum(f.get("parse_errors", 0) for f in fs), sum(f["calls"] for f in fs)),
+            "inline_think_errors": sum(f.get("inline_think", 0) for f in fs),
             "trials_truncated": rate(sum(f.get("truncated", 0) > 0 for f in fs), len(fs)),
             "per_trial": [{"task": f["task"], "calls": f["calls"], "output_tokens": f["completion_tokens"],
                            "interrupts": f["interrupts"], "agent_min": f["agent_min"], "commands": f["commands"],
@@ -909,10 +963,21 @@ class Tracker:
             att = attempts(settings, self.root / "extend", self.planned)
             planned = att["planned"]
             step_info = None
+            try:                                       # step boundaries and discarded windows, from grpo_runs.py
+                steps_json = json.loads(self.steps_file.read_text())
+            except (OSError, ValueError):
+                steps_json = {}
+            discard = [(float(x), float(y)) for x, y in (steps_json.get("discard") or [])] \
+                if isinstance(steps_json, dict) else []
+            if discard:                                # trials thrown away with a rerun step: never counted
+                gone = lambda t: t is not None and any(x <= t <= y for x, y in discard)
+                rows = [r for r in rows if not gone(r.get("queued") or r.get("start"))]
+                folders = [f for f in folders if not gone(folder_start(f["folder"]))]
+            attach_folders(rows, folders)              # context stops and exceptions, for infra() and the counts
             if step is not None:                       # one GRPO rollout (step) of the run
                 try:
-                    ends = [float(x) for x in json.loads(self.steps_file.read_text()).get("ends", [])]
-                except (OSError, ValueError, TypeError, AttributeError):
+                    ends = [float(x) for x in steps_json.get("ends", [])]
+                except (TypeError, ValueError, AttributeError):
                     ends = []
                 lo, hi, is_open = step_window(ends, step)
                 inside = lambda t: t is not None and lo < t <= hi
@@ -954,6 +1019,8 @@ def summary_text(s: dict) -> str:
             f"{head}, {o['ours_nothink']['label']} {pc(o['ours_nothink']['rate'])}. "
             f"Timeouts {pc(o['timeout_rate'])} (Tmax {pc(tm.get('timeout_rate'))}), context limit {o['seqlen']}, "
             f"64-call stops {pc(b['hit_64'])}, 120 s interrupts {b['interrupts']}. "
+            f"Thinking recorded on {pc(b.get('thinking_recorded'))} of calls; parse errors {pc(b.get('parse_error_rate'))} "
+            f"({b.get('inline_think_errors', 0)} with thinking left in the reply). "
             f"Median model calls {f(b['calls']['median'], 1)} (Tmax {f((tm.get('steps') or {}).get('median'), 1)}), "
             f"median agent min {f(b['agent_min']['median'], 1)} (Tmax {f((tm.get('agent_min') or {}).get('median'), 1)}). "
             f"Per-agent output tok/s during calls {f(b['tok_s_calls'], 1)} (Tmax {f(tm.get('tok_s_per_agent_during_calls'), 1)}), "

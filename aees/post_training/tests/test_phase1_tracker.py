@@ -47,7 +47,7 @@ def make_data(tmp_path, run="p1"):
     done = root / f"{A}__20261112-170000__abc"
     (done / "agent").mkdir(parents=True)
     (done / "result.json").write_text(json.dumps({
-        "task_name": f"terminal-bench/{A}", "finished_at": iso(T0 + 600), "exception_info": None,
+        "task_name": f"terminal-bench/{A}", "started_at": iso(T0), "finished_at": iso(T0 + 600), "exception_info": None,
         "verifier_result": {"rewards": {"reward": 1.0}},
         "agent_execution": {"started_at": iso(T0 + 60), "finished_at": iso(T0 + 540)}}))
     note = p1.INTERRUPT
@@ -131,6 +131,7 @@ def test_trial_folder_parses_str_reprs_and_counts_interrupts(tmp_path):
     root = make_data(tmp_path)
     f = p1.trial_folder(root / f"{A}__20261112-170000__abc")
     assert f["task"] == A and f["finished"] and f["reward"] == 1.0 and f["agent_min"] == pytest.approx(8)
+    assert f["trial_min"] == pytest.approx(10)       # the whole trial: setup, agent, verifier
     assert f["calls"] == 3 and f["completion_tokens"] == 800 and f["prompt_tokens"] == 3000
     assert f["call_tokens"] == [300, 500] and f["commands"] == 3
     assert f["interrupts"] == 3                       # one in the str-repr observation, two in the dict one
@@ -166,9 +167,11 @@ def test_per_task_rows_in_reference_order(tmp_path):
     assert (a["done"], a["scored"], a["passed"], a["timeouts"]) == (3, 3, 2, 1)
     assert a["results"] == ["pass", "timeout", "pass"]
     assert (a["trials_parsed"], a["calls_median"], a["interrupts"], a["stopped_64"]) == (1, 3, 3, 0)
+    assert a["rollout_min_mean"] == pytest.approx(10) and a["rollout_n"] == 1
     assert a["tmax"] == REFERENCE[A]["tmax"] and a["limit_min"] == REFERENCE[A]["limit_min"]
     assert (b["done"], b["scored"], b["infra"], b["passed"], b["pass_rate"]) == (2, 1, 1, 0, 0.0)
     assert b["trials_parsed"] == 0 and b["calls_median"] is None     # its folder is still running
+    assert b["rollout_min_mean"] is None and b["rollout_n"] == 0
     assert tasks[5]["done"] == 0 and tasks[5]["pass_rate"] is None
 
 
@@ -433,3 +436,32 @@ def test_server_with_tb21_reference_and_extension(tmp_path):
     text = p1.summary_text(s)
     assert "vs Tmax paper, TB 2.1, all tasks 43.6% ± 1.9 (released records" in text
     assert "extension to 8 attempts requested" in text
+
+
+def test_thinking_recorded_and_parse_errors_are_counted():
+    """Every call should carry its thinking (reasoning parser on); raw replies are parse errors, and one with
+    </think> in it means the thinking came back inside the reply (GRPO before 2026-11-19)."""
+    steps = [{"source": "agent", "reasoning_content": "plan", "tool_calls": []},
+             {"source": "agent", "reasoning_content": "", "tool_calls": None, "message": "x\n</think>\n\n{"},
+             {"source": "agent", "reasoning_content": "more", "tool_calls": None, "message": "not json"},
+             {"source": "user", "message": "task"}]
+    st = p1.trajectory_stats(steps)
+    assert (st["thinking_calls"], st["parse_errors"], st["inline_think"]) == (2, 2, 1)
+    f = {"finished": True, "calls": 3, "reward": 1.0, "truncated": 0, "agent_min": 1.0, "commands": 0,
+         "interrupts": 0, "completion_tokens": 0, "call_tokens": [], "task": "t", **st}
+    b = p1.behaviour([f])
+    assert (b["thinking_recorded"], b["parse_error_rate"], b["inline_think_errors"]) == (2 / 3, 2 / 3, 1)
+
+
+def test_trials_of_a_discarded_window_are_not_counted(tmp_path):
+    """A step thrown away and rerun (gen 2, step 6): grpo_runs.py writes its window into steps.json, and none of its
+    trials count, in the whole-run view or in any step."""
+    make_data(tmp_path, run="p1")
+    tracker = p1.Tracker("p1", tmp_path, p1.Live([free_port()], f"http://127.0.0.1:{free_port()}"))
+    assert tracker.snapshot()["progress"]["done"] == 5
+    (tmp_path / "monitor" / "p1").mkdir(parents=True)
+    (tmp_path / "monitor" / "p1" / "steps.json").write_text(json.dumps({"ends": [], "discard": [[T0 - 1, T0 + 1]]}))
+    assert tracker.snapshot()["progress"]["done"] == 0
+    assert tracker.snapshot(step=1)["progress"]["done"] == 0
+    (tmp_path / "monitor" / "p1" / "steps.json").write_text(json.dumps({"ends": [], "discard": [[T0 + 5, T0 + 9]]}))
+    assert tracker.snapshot()["progress"]["done"] == 5
