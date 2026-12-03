@@ -33,7 +33,7 @@ HERE = Path(__file__).resolve().parent
 BUCKET = "s3://aees-grpo-backups-611728564241"
 VANILLA_RUNS = ("grpo10h_1026_1924", "grpo10h_r2", "grpoc_1027_2058")    # steps 1, 2-6, 7-10
 LINE = re.compile(r"(?:log_utils|perf)\.py:\d+ - (rollout|step|perf) (\d+): (\{[^\n]*\})")
-ROLLOUT_END = re.compile(r"\[(\d{4}-\d\d-\d\d \d\d:\d\d:\d\d)[^\]\n]*\] log_utils\.py:\d+ - rollout \d+: \{")
+ROLLOUT_END = re.compile(r"\[(\d{4}-\d\d-\d\d \d\d:\d\d:\d\d)[^\]\n]*\] log_utils\.py:\d+ - rollout (\d+): \{")
 RESTART = re.compile(r"\[(\d{4}-\d\d-\d\d \d\d:\d\d:\d\d)[^\]\n]* main\] arguments\.py:\d+ - --tokenizer-model not set")
 RESUME = re.compile(r"aees-resume start_rollout=(\d+)")     # scripts/run.sh, before each (re)start of a GRPO run
 
@@ -74,8 +74,13 @@ def build_vanilla(out: Path) -> dict:
 
 
 def rollout_ends(text: str) -> list[float]:
-    """Unix times of Miles' 'rollout K:' lines: rollout K (step K+1) closed then; step boundaries for the trial rows."""
-    return [calendar.timegm(time.strptime(t, "%Y-%m-%d %H:%M:%S")) for t in ROLLOUT_END.findall(text)]
+    """Unix times of Miles' 'rollout K:' lines: rollout K (step K+1) closed then; step boundaries for the trial rows.
+    A run resumed after a stop logs the interrupted rollout again (from its journal): the last line of each K counts,
+    so the trials rerun after the restart belong to that rollout and the next step starts after it."""
+    last = {}
+    for t, k in ROLLOUT_END.findall(text):
+        last[int(k)] = calendar.timegm(time.strptime(t, "%Y-%m-%d %H:%M:%S"))
+    return [last[k] for k in sorted(last)]
 
 
 def restarts(text: str) -> list[float]:

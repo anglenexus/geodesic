@@ -100,6 +100,16 @@ def test_rollout_ends_reads_rollout_line_times():
     assert cmp.rollout_ends(text) == [1793700470]
 
 
+def test_a_rollout_logged_again_after_a_resume_counts_once_at_its_last_line():
+    # Node C, 11-17: rollout 5 logged at 05:18, the node was preempted in training, the resumed run logged rollout 5
+    # again at 05:40 (its trials from the journal); rollout 6 is the next step, not an empty one in between.
+    line = "[2026-11-18 {} actor_cell00000_rank00000] log_utils.py:125 - rollout {}: {{'rollout/raw_reward': 0.5}}\n"
+    text = line.format("04:27:05.5", 4) + line.format("05:18:23.6", 5) + line.format("05:40:47.9", 5) \
+        + line.format("06:30:00.0", 6)
+    ends = cmp.rollout_ends(text)
+    assert len(ends) == 3 and ends[1] - ends[0] == 73 * 60 + 42 and ends[2] - ends[1] == 49 * 60 + 13
+
+
 def test_aborted_keys_from_trial_folders():
     assert cmp.aborted_keys(["dna-insert__20261103-170738__3kCjv3G", "a__b__20261103-000000__x"]) == \
         {("dna-insert", 1793725658), ("a__b", 1793664000)}
