@@ -4,8 +4,9 @@
 
 Every --poll seconds it lists what is billing, straight from the clouds: Nebius instances in both projects (H100s in
 eu-north1, the H200 in us-central1) and running EC2 instances tagged Project=aees in us-east-2. Each instance's cost
-is its hourly rate × the time since the cloud's own creation/launch time, until it is no longer listed; the ledger
-(state/budget_ledger.json) keeps ended instances, so the total only grows. A failed listing counts every instance
+is its hourly rate × the time since the cloud's own creation/launch time, until it is no longer listed; a stopped
+instance that is started again is billed from its restart (update()). The ledger (state/budget_ledger.json) keeps
+ended stretches, so the total only grows. A failed listing counts every instance
 it last saw as still running. A margin (--margin, 5%) covers disks, egress and S3.
 
 - total ≥ soft: runs --soft-cmd once (the orderly stop: back up, then tear down).
@@ -32,7 +33,7 @@ UNKNOWN_RATE = 10.0                                                             
 # STOPPED after ~6 min) or stopped. Counting them made each failed 8 × B300 attempt look like ≈ $8 (2026-11-16).
 # Once RUNNING, an instance is billed from its creation time, so a slow start is still counted.
 NEBIUS_NOT_BILLING = {"CREATING", "STARTING", "STOPPED", "ERROR"}
-NEBIUS_PREEMPTIBLE_RATES = {"gpu-h100-sxm": 11.0 / 8}                                  # 8 × H100 preemptible: $11/h (user)
+NEBIUS_PREEMPTIBLE_RATES = {"gpu-h100-sxm": 14.0 / 8, "gpu-h200-sxm": 17.0 / 8}   # 8 x H100 $14/h, 8 x H200 $17/h preemptible (user, 2026-11-16)
 
 
 def epoch(iso: str) -> float:
@@ -76,18 +77,30 @@ def ec2_live() -> dict[str, dict] | None:
             for i, t, launch in json.loads(r.stdout or "[]")}
 
 
-def update(ledger: dict, cloud: str, live: dict | None, now: float) -> None:
+def update(ledger: dict, cloud: str, live: dict | None, now: float, poll: float = 60.0) -> None:
     """Record what `cloud` lists now. Listed instances are open until now; ones not listed any more are closed at
-    their last sighting. If the listing failed (None), every open instance of that cloud stays open until now."""
+    their last sighting. If the listing failed (None), every open instance of that cloud stays open until now.
+
+    One entry per billed stretch. An instance first seen is billed from the cloud's creation/launch time (a guard
+    started late still counts what ran before it). A stopped instance that runs again (a Nebius stop/start keeps its
+    id and creation time) gets a new entry "<id>@<time>", billed from the previous poll on, not from its creation:
+    the stopped hours aren't billed (2026-11-17: re-billing them added $126)."""
     for iid, info in (live or {}).items():
-        entry = ledger.setdefault(iid, {**info, "end": None})
-        entry["last_seen"], entry["end"] = now, None
-    for iid, entry in ledger.items():
+        key = next((k for k, e in ledger.items() if e.get("id", k) == iid and e["end"] is None), None)
+        if key is None:
+            if iid in ledger:
+                key = f"{iid}@{int(now)}"
+                ledger[key] = {**info, "start": now - poll, "id": iid, "end": None}
+            else:
+                key = iid
+                ledger[key] = {**info, "id": iid, "end": None}
+        ledger[key]["last_seen"] = now
+    for key, entry in ledger.items():
         if entry["cloud"] != cloud or entry["end"] is not None:
             continue
         if live is None:
             entry["last_seen"] = now
-        elif iid not in live:
+        elif entry.get("id", key) not in live:
             entry["end"] = entry["last_seen"]
 
 
@@ -97,10 +110,11 @@ def spend(ledger: dict, margin: float) -> float:
 
 def kill(ledger: dict) -> bool:
     """Delete every open instance; True when neither cloud lists anything afterwards."""
-    for iid, e in ledger.items():
+    for key, e in ledger.items():
         if e["end"] is None and e["cloud"] == "nebius":
-            subprocess.run(nebius_cmd() + ["compute", "instance", "delete", "--id", iid], capture_output=True, timeout=600)
-    ids = [i for i, e in ledger.items() if e["end"] is None and e["cloud"] == "ec2"]
+            subprocess.run(nebius_cmd() + ["compute", "instance", "delete", "--id", e.get("id", key)],
+                           capture_output=True, timeout=600)
+    ids = [e.get("id", k) for k, e in ledger.items() if e["end"] is None and e["cloud"] == "ec2"]
     if ids:
         subprocess.run(["aws", "ec2", "terminate-instances", "--region", EC2_REGION, "--instance-ids", *ids],
                        capture_output=True, timeout=120)
@@ -124,8 +138,8 @@ def main():
     soft_done = (args.state / "budget_soft_done").exists()
     while True:
         now = time.time()
-        update(ledger, "nebius", nebius_live(), now)
-        update(ledger, "ec2", ec2_live(), now)
+        update(ledger, "nebius", nebius_live(), now, args.poll)
+        update(ledger, "ec2", ec2_live(), now, args.poll)
         total = spend(ledger, args.margin)
         path.write_text(json.dumps(ledger, indent=1))
         live = sum(e["end"] is None for e in ledger.values())
