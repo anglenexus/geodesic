@@ -8,7 +8,7 @@
 set -euo pipefail
 DATA=${DATA:-/data}
 RUN=${RUN:?set RUN to the GRPO run name, e.g. grpo_pilot1}
-MAX_LEN=${MAX_LEN:-49152}                          # same as configs/common.sh (D10)
+MAX_LEN=${MAX_LEN:-65536}                          # same as configs/common.sh
 
 export HARBOR_TASKS_DIR=$DATA/tasks/terminal-bench-2-1   # one folder per instance_id (grpo/split_tasks.py)
 export HARBOR_TERMINUS_2_PARSER=json               # as SFT data, baseline, evaluation (grpo/harbor_parser.patch)

@@ -31,7 +31,7 @@ miles() { docker run --rm --gpus all --ipc=host --network host -v "$DATA/models:
   -v "$DATA/proto:/root/proto_out" -v "$HERE:/root/post_training" -w /root/post_training -e PYTHONPATH=/root/post_training \
   "$@"; }
 sglang_server_flags() {   # SGLang flags as Miles would pass them (configs/grpo.sh), without the --sglang- prefix
-  ( SAVE_DIR=/tmp/preflight MAX_LEN=${MAX_LEN:-49152}; source "$HERE/configs/grpo.sh"; printf '%s\n' "${SGLANG_SERVER[@]}" )
+  ( SAVE_DIR=/tmp/preflight MAX_LEN=${MAX_LEN:-65536}; source "$HERE/configs/grpo.sh"; printf '%s\n' "${SGLANG_SERVER[@]}" )
 }
 
 t0() {

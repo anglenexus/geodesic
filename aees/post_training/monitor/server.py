@@ -82,7 +82,7 @@ def trial_row(trial: Path) -> dict | None:
     """One Harbor trial folder -> {"task", "trial", "dir", "outcome", "reward", "turns", "tokens_in",
     "tokens_out", "parse_errors", "start", "end"} (times in unix seconds), or None while it's running.
     Outcome, first match wins (PLAN.md §8 item 6): infra (excluded from training) / passed (reward 1,
-    even after a timeout) / timeout / context_limit (48k) / error (other exception or no reward) / failed."""
+    even after a timeout) / timeout / context_limit (65k) / error (other exception or no reward) / failed."""
     try:
         r = json.loads((trial / "result.json").read_text())   # Harbor writes it once, when the trial ends
     except (FileNotFoundError, json.JSONDecodeError):
