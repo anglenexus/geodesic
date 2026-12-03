@@ -30,6 +30,10 @@ up() { tmux has-session -t "$1" 2>/dev/null; }
 ENV_LOAD="set -a; source $RUN_ENV; set +a; export SAVE_DIR=$SAVE_DIR DEST=$DEST;"
 # Docker doesn't come back by itself after a preemption reboot on the Nebius image; the task containers need it.
 systemctl is-active --quiet docker || sudo systemctl start docker
+# Inbound only ssh (scripts/node_firewall.sh): Ray's job API has no authentication. A reboot clears the rules.
+bash "$HERE/scripts/node_firewall.sh" > /dev/null
+# ... and keeps it so: reapplies the firewall, stops foreign Ray jobs, kills intrusion processes (scripts/node_guard.py).
+up guard || tmux new -d -s guard "sudo python3 $HERE/scripts/node_guard.py 2>&1 | tee -a $DATA/monitor/node_guard.out"
 
 if up train; then echo "train is already running"; exit 0; fi
 if [ -f "$HOST_SAVE/train.exit" ] && [ "$(cat "$HOST_SAVE/train.exit")" = 0 ]; then
