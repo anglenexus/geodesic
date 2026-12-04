@@ -124,14 +124,36 @@ def test_longest_expected_task_starts_first_once_slots_free(start):
     assert all(r["reward"] == 1.0 for _, r in out)
 
 
-def test_unknown_task_gets_the_mean_and_observed_minutes_take_over():
-    pool = dispatch.Pool(["a:1"], 1, {"x": 10.0, "y": 20.0})
+def test_each_log_row_records_the_priority_it_started_on(start):
+    """For comparing ordering policies later: expected minutes and their source, queue order, occupancy."""
+    box = FakeBox(delay={"blocker": 0.4})
+    base, log = start([box], slots=1, minutes={"short": 3.0, "long": 30.0})
+    th = threading.Thread(target=run_trial, args=(base, "blocker"))
+    th.start()
+    time.sleep(0.1)
+    run_all(base, ["short", "long"], gap=0.02)
+    th.join()
+    rows = {r["task"]: r for r in map(json.loads, log.read_text().splitlines())}
+    assert rows["long"]["expected_min"] == 30.0 and rows["long"]["expected_src"] == "seed"
+    assert rows["short"]["expected_min"] == 3.0
+    assert rows["blocker"]["expected_src"] == "seed_mean" and rows["blocker"]["expected_min"] == 16.5
+    assert rows["long"]["start"] < rows["short"]["start"] and rows["long"]["waiting_after"] == 1
+    assert all(r["running_after"] == 1 for r in rows.values())
+
+
+def test_unknown_task_gets_the_mean_and_only_the_previous_step_sets_priorities():
+    pool = dispatch.Pool(["a:1"], 1, {"x": 10.0, "y": 20.0}, step_gap=0.05)
     assert pool.expected("new") == 15.0
-    pool.acquire("x")
-    pool.release("a:1", "x", 2.0)
-    pool.acquire("x")
-    pool.release("a:1", "x", 4.0)
+    for m in (2.0, 4.0):                               # step 1: x finishes fast, but its other trials keep the seed
+        pool.acquire("x"); pool.release("a:1", "x", m)
+        assert pool.expected("x") == 10.0
+    time.sleep(0.1)                                    # training: the pool sits empty
+    pool.acquire("x"); assert pool.expected("x") == 3.0 and pool.source("x") == "previous_step"
+    pool.release("a:1", "x", 30.0)                     # step 2 runs long: still step 1's minutes in step 2
     assert pool.expected("x") == 3.0 and pool.expected("y") == 20.0
+    time.sleep(0.1)
+    pool.acquire("y"); pool.release("a:1", "y", 1.0)
+    assert pool.expected("x") == 30.0                  # step 3: step 2's minutes only, not step 1's
     assert dispatch.Pool(["a:1"], 1, {}).expected("anything") == 0.0
 
 
@@ -205,6 +227,19 @@ def test_seed_minutes_cover_the_training_tasks():
     minutes = json.loads((Path(__file__).resolve().parents[1] / "grpo/task_minutes.json").read_text())
     tasks = read_list(STATE / LISTS["train"])
     assert sorted(minutes) == sorted(tasks) and all(m > 0 for m in minutes.values())
+
+
+def test_previous_step_priorities_survive_a_restart(tmp_path):
+    hist = tmp_path / "history.json"
+    hist.write_text(json.dumps({"previous": {"x": [6.0, 8.0]}}))                 # seed: the latest rollout
+    pool = dispatch.Pool(["a:1"], 1, {"x": 10.0}, history=str(hist), step_gap=60)
+    assert pool.expected("x") == 7.0
+    pool.acquire("x"); pool.release("a:1", "x", 1.0)                             # mid-step, then preempted
+    again = dispatch.Pool(["a:1"], 1, {"x": 10.0}, history=str(hist), step_gap=60)
+    assert again.expected("x") == 7.0 and again.current == {"x": [1.0]}         # same step, same priorities
+    time.sleep(0.01)
+    again.step_gap = 0.0                                                         # the relaunch idles a while first:
+    again.acquire("x"); assert again.expected("x") == 7.0                       # the half step is not rolled over
 
 
 def test_fixed_order_keeps_the_seed_minutes():                       # phase 1: longest time limit first throughout

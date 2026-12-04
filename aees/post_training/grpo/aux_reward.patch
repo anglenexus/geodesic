@@ -26,10 +26,10 @@ index bc1eb7fb1e..6d48467296 100644
                      not self.args.use_rollout_logprobs or self.args.get_mismatch_metrics
 diff --git a/miles/backends/megatron_utils/aux_q.py b/miles/backends/megatron_utils/aux_q.py
 new file mode 100644
-index 0000000000..49486e6eef
+index 0000000000..fe9a9809ea
 --- /dev/null
 +++ b/miles/backends/megatron_utils/aux_q.py
-@@ -0,0 +1,121 @@
+@@ -0,0 +1,184 @@
 +"""--opd-baseline exact (aees auxiliary reward): the teacher's per-token advantage against the policy,
 +
 +    A^Q(s, x) = Q(s, x) − Σ_a π(a|s)·Q(s, a)
@@ -40,7 +40,15 @@ index 0000000000..49486e6eef
 +logits are too large to keep, so the teacher pass saves each micro-batch's final hidden states (the output layer's
 +input) and the policy pass recomputes Q = W·h, W the weight the output layer is called with (Megatron passes the
 +embedding there when the model ties them). The output layer is shared: LoRA doesn't adapt it and the teacher is the
-+base with an adapter merged into the adapted projections. Tensor, context and pipeline parallel size 1 only.
++base with an adapter merged into the adapted projections.
++
++Tensor parallel: the policy logits and the output layer's weight are split by vocabulary (rank r holds entries
++[r·V/tp, (r+1)·V/tp)), so the softmax normalizer, Σ_a π·Q and Q(s, x) are reduced over the tensor-parallel group. With
++sequence parallel the output layer's input is split by sequence; each rank saves its own slice and the policy pass
++gathers them back. Context parallel: a rank holds its own rows of each sequence (the zigzag halves); get_responses
++slices the hidden states exactly as the log-probs, so A^Q comes out in the local layout the log-probs, advantages
++and loss masks share (training_utils/data/context_parallel.py). Pipeline parallel size 1 only. Every rank keeps its
++files in its own directory.
 +"""
 +import os
 +import shutil
@@ -51,17 +59,49 @@ index 0000000000..49486e6eef
 +
 +
 +def aq_rows(z_pi: torch.Tensor, h_q: torch.Tensor, weight: torch.Tensor, targets: torch.Tensor,
-+            temperature: float = 1.0, vocab: int | None = None, chunk: int = 1024) -> torch.Tensor:
-+    """A^Q for R rows: z_pi (R, V) policy logits, h_q (R, H) teacher hidden states, weight (V, H), targets (R,).
-+    fp32, in chunks of rows (one chunk's two (chunk, V) blocks at a time)."""
++            temperature: float = 1.0, vocab: int | None = None, chunk: int = 1024, *, vocab_start: int = 0,
++            reduce=None) -> torch.Tensor:
++    """A^Q for R rows: z_pi (R, Vl) policy logits for vocabulary entries [vocab_start, vocab_start + Vl), h_q (R, H)
++    teacher hidden states, weight (Vl, H) the same rows of the output layer, targets (R,) global token ids; entries at
++    or past `vocab` (padding) are left out. reduce(t, op) returns t summed ('sum') or maxed ('max') over the ranks that
++    hold the other vocabulary slices (None: this shard is the whole vocabulary). fp32, in chunks of rows."""
++    reduce = reduce or (lambda t, op: t)
++    keep = weight.shape[0] if vocab is None else max(0, min(weight.shape[0], vocab - vocab_start))
 +    out = []
 +    for i in range(0, targets.shape[0], chunk):
-+        zp, zq = z_pi[i:i + chunk].float(), (h_q[i:i + chunk] @ weight.T).float()
-+        if vocab is not None:
-+            zp, zq = zp[:, :vocab], zq[:, :vocab]
-+        pi = torch.softmax(zp / temperature, dim=-1)
-+        out.append(zq.gather(-1, targets[i:i + chunk, None].long()).squeeze(-1) - (pi * zq).sum(-1))
++        zp = z_pi[i:i + chunk, :keep].float() / temperature
++        zq = (h_q[i:i + chunk] @ weight[:keep].T).float()
++        rows = zp.shape[0]
++        m = reduce(zp.max(-1).values if keep else zp.new_full((rows,), float("-inf")), "max")
++        e = torch.exp(zp - m[:, None])
++        z = reduce(e.sum(-1), "sum")
++        v = reduce((e * zq).sum(-1), "sum") / z                                     # Σ_a π(a|s)·Q(s, a)
++        t = targets[i:i + chunk].long() - vocab_start
++        own = (t >= 0) & (t < keep)
++        q = zq.gather(-1, t.clamp(0, max(keep - 1, 0))[:, None]).squeeze(-1) if keep else zq.new_zeros(rows)
++        out.append(reduce(torch.where(own, q, torch.zeros_like(q)), "sum") - v)
 +    return torch.cat(out) if out else z_pi.new_zeros(0, dtype=torch.float32)
++
++
++def _tp():
++    """(size, rank, group) of the tensor-parallel group; (1, 0, None) outside Megatron."""
++    try:
++        from miles.backends.training_utils.parallel import get_parallel_state
++
++        tp = get_parallel_state().tp
++        return tp.size, tp.rank, tp.group
++    except (ImportError, AssertionError):
++        return 1, 0, None
++
++
++def _all_reduce(group):
++    import torch.distributed as dist
++
++    def reduce(t: torch.Tensor, op: str) -> torch.Tensor:
++        t = t.contiguous()
++        dist.all_reduce(t, op=dist.ReduceOp.MAX if op == "max" else dist.ReduceOp.SUM, group=group)
++        return t
++    return reduce
 +
 +
 +def per_sample(logits, aux_hidden, aux_weight, *, args, unconcat_tokens, total_lengths, response_lengths,
@@ -69,13 +109,29 @@ index 0000000000..49486e6eef
 +    """A^Q on each sample's response rows, sliced exactly as the log-probs are (get_responses on both tensors)."""
 +    from miles.backends.training_utils.loss.hub.logit_processors import get_responses
 +
++    size, rank, group = _tp()
++    assert logits.shape[-1] == aux_weight.shape[0], f"logits {tuple(logits.shape)} vs weight {tuple(aux_weight.shape)}"
++    tp_kw = dict(vocab_start=rank * aux_weight.shape[0], reduce=_all_reduce(group) if size > 1 else None)
 +    kw = dict(args=args, unconcat_tokens=unconcat_tokens, total_lengths=total_lengths,
 +              response_lengths=response_lengths, max_seq_lens=max_seq_lens)
 +    out = []
 +    for (z_pi, x), (h_q, x_h) in zip(get_responses(logits, **kw), get_responses(aux_hidden, **kw), strict=True):
 +        assert torch.equal(x, x_h) and z_pi.shape[0] == h_q.shape[0]
-+        out.append(aq_rows(z_pi, h_q, aux_weight, x, args.rollout_temperature, getattr(args, "vocab_size", None)))
++        out.append(aq_rows(z_pi, h_q, aux_weight, x, args.rollout_temperature, getattr(args, "vocab_size", None),
++                           **tp_kw))
 +    return out
++
++
++def gather_sequence(h: torch.Tensor, size: int, group) -> torch.Tensor:
++    """[1, S/size, H] slices from the `size` ranks of `group`, in rank order, as [1, S, H]."""
++    if size == 1:
++        return h
++    import torch.distributed as dist
++
++    x = h.squeeze(0).contiguous()
++    full = x.new_empty((x.shape[0] * size, x.shape[1]))
++    dist.all_gather_into_tensor(full, x, group=group)
++    return full.unsqueeze(0)
 +
 +
 +def _output_layer(model) -> torch.nn.Module:
@@ -87,8 +143,10 @@ index 0000000000..49486e6eef
 +class AuxQ:
 +    """One forward_only pass: 'teacher' saves hidden states per micro-batch, 'policy' loads them in the same order."""
 +
-+    def __init__(self, model, mode: str, directory: Path):
++    def __init__(self, model, mode: str, directory: Path, sequence_parallel: bool = False):
 +        self.mode, self.dir, self.k, self.captured = mode, directory, 0, []
++        size, _, group = _tp()
++        self.sp = (size, group) if sequence_parallel else (1, None)   # the output layer's input is split by sequence
 +        self.layer = _output_layer(model)
 +        self.hook = self.layer.register_forward_pre_hook(self._capture, with_kwargs=True)
 +
@@ -100,9 +158,10 @@ index 0000000000..49486e6eef
 +        """Called after each micro-batch's forward; returns extra callback kwargs (policy pass) or {}."""
 +        assert self.captured, "the output layer didn't run"
 +        h, weight = self.captured[0]                         # the main head's call (MTP heads would come after)
-+        h = h.transpose(0, 1)                                # [S, 1, H] -> [1, S, H]
++        h = h.transpose(0, 1)                                # [S(/tp), 1, H] -> [1, S(/tp), H]: this rank's slice
 +        self.captured.clear()
-+        assert h.shape[:2] == output_tensor.shape[:2], f"{h.shape} vs {output_tensor.shape}"
++        assert h.shape[0] == output_tensor.shape[0] and h.shape[1] * self.sp[0] == output_tensor.shape[1], \
++            f"{h.shape} (x{self.sp[0]}) vs {output_tensor.shape}"
 +        path, self.k = self.dir / f"{self.k}.pt", self.k + 1
 +        if self.mode == "teacher":
 +            torch.save(h.detach().to("cpu"), path)
@@ -110,7 +169,7 @@ index 0000000000..49486e6eef
 +        h_q = torch.load(path).to(output_tensor.device)
 +        assert h_q.shape == h.shape, f"micro-batch {self.k - 1}: teacher {tuple(h_q.shape)} vs policy {tuple(h.shape)}"
 +        assert weight is not None, "the output layer has no weight"
-+        return {"aux_hidden": h_q, "aux_weight": weight}
++        return {"aux_hidden": gather_sequence(h_q, *self.sp), "aux_weight": weight}
 +
 +    def end(self) -> None:
 +        self.hook.remove()
@@ -125,13 +184,17 @@ index 0000000000..49486e6eef
 +def begin(args, model, store_prefix: str) -> AuxQ | None:
 +    if getattr(args, "opd_baseline", None) != "exact" or store_prefix not in ("teacher_", ""):
 +        return None
-+    directory = Path(os.environ.get("MILES_AUX_Q_DIR", "/tmp/miles_aux_q"))
++    import torch.distributed as dist
++
++    rank = dist.get_rank() if dist.is_available() and dist.is_initialized() else 0
++    directory = Path(os.environ.get("MILES_AUX_Q_DIR", "/tmp/miles_aux_q")) / f"rank{rank}"
++    sp = bool(getattr(args, "sequence_parallel", False))
 +    if store_prefix == "teacher_":
 +        shutil.rmtree(directory, ignore_errors=True)
 +        directory.mkdir(parents=True)
-+        return AuxQ(model, "teacher", directory)
++        return AuxQ(model, "teacher", directory, sp)
 +    assert (directory / "count").exists(), "--opd-baseline exact: the policy pass needs the teacher pass first"
-+    return AuxQ(model, "policy", directory)
++    return AuxQ(model, "policy", directory, sp)
 +
 +
 +@contextmanager
@@ -216,7 +279,7 @@ index c84d2fe1e6..67aec56a03 100644
  
  
 diff --git a/miles/backends/training_utils/loss/hub/opd.py b/miles/backends/training_utils/loss/hub/opd.py
-index 2635604bcc..e1ae1336a0 100644
+index 2635604bcc..7fa932c90e 100644
 --- a/miles/backends/training_utils/loss/hub/opd.py
 +++ b/miles/backends/training_utils/loss/hub/opd.py
 @@ -31,6 +31,9 @@ def apply_opd_kl_to_advantages(
@@ -229,7 +292,7 @@ index 2635604bcc..e1ae1336a0 100644
      if precomputed_reverse_kls is not None:
          if len(advantages) != len(precomputed_reverse_kls):
              raise ValueError(
-@@ -92,3 +95,28 @@ def apply_opd_kl_to_advantages(
+@@ -92,3 +95,64 @@ def apply_opd_kl_to_advantages(
  
      # Store reverse KL for logging.
      rollout_data["opd_reverse_kl"] = reverse_kls
@@ -243,21 +306,57 @@ index 2635604bcc..e1ae1336a0 100644
 +) -> None:
 +    """--opd-baseline exact: advantages += opd_kl_coef * A^Q per response token, A^Q = Q(s, x) − Σ_a π(a|s)·Q(s, a)
 +    from the teacher's raw logits and the policy's distribution (megatron_utils/aux_q.py, rollout_data["aux_q"]).
-+    No entropy term. The sampled-token reverse KL (student_logp − teacher_logp) is still stored for logging."""
++    No entropy term. The sampled-token reverse KL (student_logp − teacher_logp) is still stored for logging.
++    A^Q is added on generated tokens only (loss mask 1: thinking and reply), never on tool or terminal output.
++    --opd-aux-reply-only: on reply tokens only, not on the thinking before each turn's </think>."""
 +    aux_q = rollout_data.get("aux_q")
 +    teacher_log_probs = rollout_data.get("teacher_log_probs")
 +    if aux_q is None or teacher_log_probs is None:
 +        raise ValueError("--opd-baseline exact needs aux_q and teacher_log_probs (teacher pass, then policy pass).")
 +    if not (len(advantages) == len(aux_q) == len(student_log_probs) == len(teacher_log_probs)):
 +        raise ValueError(f"OPD length mismatch: advantages={len(advantages)}, aux_q={len(aux_q)}.")
++    # Built on the whole response, then cut to this rank's rows the way the loss masks are (identity at CP 1).
++    from miles.backends.training_utils.data.context_parallel import get_local_response_loss_masks
++
++    response_lengths = rollout_data["response_lengths"]
++    if getattr(args, "opd_aux_reply_only", False):
++        full = [aux_reply_mask(torch.as_tensor(rollout_data["tokens"][i])[-response_lengths[i]:],
++                               rollout_data["loss_masks"][i], args.opd_think_end_token_id)
++                for i in range(len(advantages))]
++    else:
++        full = [torch.as_tensor(m).float() for m in rollout_data["loss_masks"]]
++    aux_masks = get_local_response_loss_masks(rollout_data["total_lengths"], response_lengths, full,
++                                              args.qkv_format, rollout_data.get("max_seq_lens"))
 +    reverse_kls = []
 +    for i, adv in enumerate(advantages):
 +        a = aux_q[i].detach().to(device=adv.device, dtype=adv.dtype)
 +        if a.shape != adv.shape:
 +            raise ValueError(f"OPD shape mismatch at sample {i}: advantages={tuple(adv.shape)}, aux_q={tuple(a.shape)}.")
++        a = a * aux_masks[i].to(device=a.device, dtype=a.dtype)
 +        advantages[i] = adv + args.opd_kl_coef * a
 +        reverse_kls.append(student_log_probs[i].detach() - teacher_log_probs[i].detach().to(adv.device))
 +    rollout_data["opd_reverse_kl"] = reverse_kls
++
++
++def aux_reply_mask(response_tokens: torch.Tensor, loss_mask: torch.Tensor, think_end: int) -> torch.Tensor:
++    """1.0 on generated reply tokens, 0.0 elsewhere. Each turn's generated run (loss mask 1) starts inside the
++    thinking block (the chat template's generation prompt opens <think>); the run's first `think_end` token closes it,
++    so the tokens after it are the reply. A run with no `think_end` (cut at the token cap) is all thinking."""
++    mask = torch.as_tensor(loss_mask, device=response_tokens.device).bool()
++    if mask.numel() != response_tokens.numel():
++        raise ValueError(f"loss mask {mask.numel()} vs response tokens {response_tokens.numel()}")
++    if mask.numel() == 0:
++        return torch.zeros(0, device=mask.device)
++    prev = torch.cat([mask.new_zeros(1), mask[:-1]])
++    run = torch.cumsum(mask & ~prev, 0)                                   # generated-run index (0 before the first)
++    end = (response_tokens == think_end) & mask
++    ends = torch.cumsum(end.long(), 0)                                    # think_end tokens up to and including here
++    before = ends - end.long()
++    starts = torch.nonzero(mask & ~prev).squeeze(-1)
++    at_start = torch.zeros(int(run.max().item()) + 1, dtype=torch.long, device=mask.device)
++    at_start[1:] = before[starts]                                         # think_end tokens before each run
++    closed = (before - at_start[run]) > 0                                 # strictly after this run's first think_end
++    return (mask & closed).float()
 diff --git a/miles/ray/specs/train.py b/miles/ray/specs/train.py
 index 53b23952f0..c1227e859f 100644
 --- a/miles/ray/specs/train.py
@@ -273,10 +372,10 @@ index 53b23952f0..c1227e859f 100644
          )
      return specs
 diff --git a/miles/utils/arguments.py b/miles/utils/arguments.py
-index 32860e8d78..9cc15c0900 100644
+index 32860e8d78..83af283da5 100644
 --- a/miles/utils/arguments.py
 +++ b/miles/utils/arguments.py
-@@ -1930,6 +1930,17 @@ def get_miles_extra_args_provider(add_custom_arguments=None):
+@@ -1930,6 +1930,31 @@ def get_miles_extra_args_provider(add_custom_arguments=None):
                  default=1.0,
                  help="On-policy distillation KL penalty coefficient. Default is 1.0.",
              )
@@ -288,13 +387,27 @@ index 32860e8d78..9cc15c0900 100644
 +                help=(
 +                    "'student_logp': default OPD, advantages -= coef * (log pi(x) - log p_teacher(x)). 'exact' (aees "
 +                    "auxiliary reward): advantages += coef * (Q(s,x) - sum_a pi(a|s) Q(s,a)), Q = the teacher's raw "
-+                    "logits; the baseline is V(s) under pi, no entropy term. Megatron teacher, TP = CP = PP = 1."
++                    "logits; the baseline is V(s) under pi, no entropy term. Megatron teacher, PP = 1."
 +                ),
++            )
++            parser.add_argument(
++                "--opd-aux-reply-only",
++                action="store_true",
++                help=(
++                    "--opd-baseline exact: add the term on reply tokens only, not on the thinking before each "
++                    "turn's --opd-think-end-token-id."
++                ),
++            )
++            parser.add_argument(
++                "--opd-think-end-token-id",
++                type=int,
++                default=None,
++                help="The tokenizer's </think> id, for --opd-aux-reply-only.",
 +            )
              parser.add_argument(
                  "--opd-log-prob-top-k",
                  type=int,
-@@ -2001,6 +2012,16 @@ def get_miles_extra_args_provider(add_custom_arguments=None):
+@@ -2001,6 +2026,16 @@ def get_miles_extra_args_provider(add_custom_arguments=None):
              parser.add_argument(
                  "--opd-teacher-ckpt-step", type=int, default=None, help="The checkpoint step for OPD teacher model."
              )
@@ -311,7 +424,7 @@ index 32860e8d78..9cc15c0900 100644
              return parser
  
          def add_router_arguments(parser):
-@@ -3645,7 +3666,17 @@ def miles_validate_args(args):
+@@ -3645,7 +3680,21 @@ def miles_validate_args(args):
  
              parse_teacher_urls(args.opd_teacher_urls)  # fail fast on malformed/duplicate entries
  
@@ -319,8 +432,12 @@ index 32860e8d78..9cc15c0900 100644
 +        if args.opd_baseline == "exact":
 +            if args.opd_type != "megatron" or args.opd_log_prob_top_k > 0 or args.true_on_policy_mode:
 +                raise ValueError("--opd-baseline exact needs --opd-type megatron, no top-k, no true-on-policy mode.")
-+            if (args.tensor_model_parallel_size, args.context_parallel_size, args.pipeline_model_parallel_size) != (1, 1, 1):
-+                raise ValueError("--opd-baseline exact supports TP = CP = PP = 1 only.")
++            if args.pipeline_model_parallel_size != 1:
++                raise ValueError("--opd-baseline exact supports PP = 1 only.")
++            if args.allgather_cp:   # the log-probs are redistributed after the all-gather; A^Q is not
++                raise ValueError("--opd-baseline exact supports zigzag context parallel only, not --allgather-cp.")
++        if args.opd_aux_reply_only and (args.opd_baseline != "exact" or args.opd_think_end_token_id is None):
++            raise ValueError("--opd-aux-reply-only needs --opd-baseline exact and --opd-think-end-token-id.")
 +        if args.opd_teacher_lora_path is not None:
 +            if args.opd_type != "megatron" or args.opd_teacher_load is not None:
 +                raise ValueError("--opd-teacher-lora-path needs --opd-type megatron and no --opd-teacher-load.")

@@ -220,7 +220,7 @@ def test_box_serve_phase1_sets_the_tmax_aligned_env(box, tmp_path):      # align
 
 def test_agent_server_takes_the_output_cap_from_the_env():
     text = (HERE / "scripts/agent_server.sh").read_text()
-    assert "AGENT_MAX_OUTPUT_TOKENS=${AGENT_MAX_OUTPUT_TOKENS:-8192}" in text and "MAX_LEN=${MAX_LEN:-49152}" in text
+    assert "AGENT_MAX_OUTPUT_TOKENS=${AGENT_MAX_OUTPUT_TOKENS:-8192}" in text and "MAX_LEN=${MAX_LEN:-65536}" in text
 
 
 def test_phase1_serve_starts_four_tp2_engines(tmp_path):
@@ -279,16 +279,17 @@ def grpo_arrays(**env) -> dict:
 def test_grpo_config_defaults_and_overrides():
     a = grpo_arrays()
     assert a["SGLANG_SERVER"] == ["--mem-fraction-static", "0.85", "--context-length", "57344", "--dtype", "bfloat16",
-                                  "--lora-backend", "triton"]
+                                  "--lora-backend", "triton", "--reasoning-parser", "qwen3"]
     assert a["SGLANG_ARGS"][4:] == ["--sglang-mem-fraction-static", "0.85", "--sglang-context-length", "57344",
-                                    "--sglang-dtype", "bfloat16", "--sglang-lora-backend", "triton"]
-    assert a["SAVE_ARGS"] == ["--save", "/tmp/s", "--save-interval", "10"]
+                                    "--sglang-dtype", "bfloat16", "--sglang-lora-backend", "triton",
+                                    "--sglang-reasoning-parser", "qwen3"]
+    assert a["SAVE_ARGS"] == ["--save", "/tmp/s", "--save-interval", "1"]     # every step (cost_roi.md E4)
     g = a["GRPO_ARGS"]
     assert g[g.index("--rollout-batch-size") + 1] == "20" and g[g.index("--n-samples-per-prompt") + 1] == "8"
-    b = grpo_arrays(SGLANG_EXTRA="--max-running-requests 96", SAVE_INTERVAL="1", ROLLOUT_BATCH="2", N_SAMPLES="4",
+    b = grpo_arrays(SGLANG_EXTRA="--max-running-requests 96", SAVE_INTERVAL="10", ROLLOUT_BATCH="2", N_SAMPLES="4",
                     GLOBAL_BATCH="8")
     assert b["SGLANG_SERVER"][-2:] == ["--max-running-requests", "96"] and "--sglang-max-running-requests" in b["SGLANG_ARGS"]
-    assert b["SAVE_ARGS"][-1] == "1"
+    assert b["SAVE_ARGS"][-1] == "10"
     g = b["GRPO_ARGS"]
     assert [g[g.index(f) + 1] for f in ["--rollout-batch-size", "--n-samples-per-prompt", "--global-batch-size"]] == ["2", "4", "8"]
 
@@ -312,7 +313,7 @@ def test_t3_groups_survive_the_infra_filter():
 def test_preflight_t0_records_rows(tmp_path):
     docker = r'''
 case "$*" in
-  *"--help"*) echo "--mem-fraction-static --context-length --dtype --lora-backend --enable-lora --max-lora-rank --lora-target-modules --lora-paths" ;;
+  *"--help"*) echo "--mem-fraction-static --context-length --dtype --lora-backend --reasoning-parser --enable-lora --max-lora-rank --lora-target-modules --lora-paths" ;;
   *nvidia-smi*) echo "GPU 0: NVIDIA H200" ;;
 esac'''
     curl = r'''
@@ -419,10 +420,10 @@ def test_resume_from_restores_the_optimizer_and_points_at_the_iteration():
     ckpt, grpo = ckpt_and_grpo(RESUME_FROM="/root/ckpt/r/iter_0000007/adapter")
     assert "--no-load-optim" not in ckpt and "--finetune" in ckpt
     assert grpo[grpo.index("--lora-adapter-path") + 1] == "/root/ckpt/r/iter_0000007/adapter"
-    r = subprocess.run(["bash", "-c", "source configs/common.sh 2>/dev/null; source configs/grpo.sh"], cwd=HERE,
-                       env={**os.environ, "SAVE_DIR": str(HERE / ".pytest_cache/s"), "RESUME_FROM": "/x", "INIT_ADAPTER": "/y"},
-                       capture_output=True, text=True)
-    assert r.returncode == 2 and "not both" in r.stdout
+    # A resumed run's checkpoint already carries the warm start: RESUME_FROM wins, INIT_ADAPTER is not copied.
+    ckpt, grpo = ckpt_and_grpo(RESUME_FROM="/root/ckpt/r/iter_0000007/adapter", INIT_ADAPTER="/nonexistent/sft")
+    assert grpo[grpo.index("--lora-adapter-path") + 1] == "/root/ckpt/r/iter_0000007/adapter"
+    assert grpo.count("--lora-adapter-path") == 1
 
 
 # ---- H200: scripts/box_check.sh, before launch.sh starts Miles ----

@@ -2,6 +2,7 @@
 # From the laptop: create the H200 with the Nebius CLI (service-account profile), then print its IP for kickoff.sh.
 #
 #   bash scripts/nebius_up.sh              # ~1 min to RUNNING, ~1 more for ssh; writes state/nebius.env
+#   PREEMPTIBLE=1 ...                      # preemptible: Nebius stops it when preempted (disk kept); $11/h for 8 x H100
 #
 # One-time profile (summary.md, step 0):
 #   nebius profile create aees --endpoint api.nebius.cloud --service-account-id <serviceaccount-...> \
@@ -36,11 +37,20 @@ user_data=$(printf '#cloud-config\nusers:\n  - name: %s\n    sudo: ALL=(ALL) NOP
   --boot-disk-managed-disk-size-gibibytes "$DISK_GB" \
   --boot-disk-managed-disk-source-image-family-image-family ubuntu24.04-cuda13.0 --boot-disk-attach-mode READ_WRITE \
   --network-interfaces "[{\"name\": \"eth0\", \"ip_address\": {}, \"public_ip_address\": {}, \"subnet_id\": \"$SUBNET\"}]" \
-  --cloud-init-user-data "$user_data" > "$STATE/nebius_instance.yaml"
+  --cloud-init-user-data "$user_data" \
+  ${PREEMPTIBLE:+--preemptible-on-preemption STOP --follows-spot-price --recovery-policy fail} > "$STATE/nebius_instance.yaml"
 id=$(grep -m1 -oE 'computeinstance-[a-z0-9]+' "$STATE/nebius_instance.yaml")
 ip=$(sed -n '/public_ip_address:/,/address:/p' "$STATE/nebius_instance.yaml" | grep -oE '[0-9]+(\.[0-9]+){3}' | tail -1)
-printf 'NEBIUS_INSTANCE_ID=%s\nH200_IP=%s\nH200_USER=%s\n' "$id" "$ip" "$SSH_USER" > "$STATE/nebius.env"
-echo "created $id at $ip; waiting for ssh"
+GPUS=${PRESET%%gpu*}
+case "$PLATFORM:${PREEMPTIBLE:-}" in                    # $/h for the whole node; USD_PER_HOUR overrides
+  gpu-h100-sxm:1) RATE=$(awk -v g="$GPUS" 'BEGIN{print 11 * g / 8}') ;;      # preemptible 8 x H100: $11/h (user)
+  gpu-h100-sxm:)  RATE=$(awk -v g="$GPUS" 'BEGIN{print 4.5 * g}') ;;
+  gpu-h200-sxm:*) RATE=$(awk -v g="$GPUS" 'BEGIN{print 5.4 * g}') ;;
+  *)              RATE=unknown ;;
+esac
+printf 'NEBIUS_INSTANCE_ID=%s\nH200_IP=%s\nH200_USER=%s\nNEBIUS_PROJECT=%s\nUSD_PER_HOUR=%s\n' "$id" "$ip" "$SSH_USER" \
+  "$PROJECT" "${USD_PER_HOUR:-$RATE}" > "$STATE/nebius.env"
+echo "created $id at $ip (~\$${USD_PER_HOUR:-$RATE}/h${PREEMPTIBLE:+, preemptible}); waiting for ssh"
 for _ in $(seq 60); do
   ssh -o ConnectTimeout=5 -o BatchMode=yes -o StrictHostKeyChecking=accept-new -x "$SSH_USER@$ip" \
     'nvidia-smi --query-gpu=name,driver_version --format=csv,noheader' 2>/dev/null && break

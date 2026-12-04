@@ -11,6 +11,7 @@ import argparse
 import heapq
 import itertools
 import json
+import os
 import statistics
 import threading
 import time
@@ -27,24 +28,58 @@ class Server(ThreadingHTTPServer):
 
 
 class Pool:
-    """Free slots per box and the waiting trials, longest expected first."""
+    """Free slots per box and the waiting trials, longest expected first.
 
-    def __init__(self, backends: list[str], slots: int, minutes: dict[str, float], adapt: bool = True):
+    A task's expected minutes are the mean of its trials in the PREVIOUS step's rollout (the last rollout that
+    finished), never a mix of older steps or of the step still running. A new step is recognized when a trial is
+    queued after the pool has sat empty (nothing running or waiting) for `step_gap` seconds: GRPO trains between
+    rollouts for minutes, while trials within one rollout follow each other at once. With --history the previous
+    and the running step's minutes are kept on disk, so a restart after a preemption uses the same priorities; a new
+    run's history file starts as the latest rollout's (links.sh HISTORY_SEED). Without one: the seed minutes."""
+
+    def __init__(self, backends: list[str], slots: int, minutes: dict[str, float], adapt: bool = True,
+                 history: str | None = None, step_gap: float = 120.0):
         self.free = {b: slots for b in backends}
-        self.slots, self.seed, self.seen, self.adapt = slots, dict(minutes), {}, adapt
+        self.slots, self.seed, self.adapt = slots, dict(minutes), adapt
+        self.previous, self.current = {}, {}               # task -> minutes of each trial in that step's rollout
+        self.history, self.step_gap = history, step_gap
+        if history and os.path.exists(history):
+            h = json.load(open(history))
+            self.previous, self.current = h.get("previous", {}), h.get("current", {})
+        self.idle_since = time.time()
+        self.released = False                              # a step can end only after a trial finished here, so a
         self.waiting, self.seq = [], itertools.count()
-        self.cv = threading.Condition()
+        self.granted = {}                                  # thread id -> the last acquire's decision
+        self.cv = threading.Condition()                    # restart's slow start never rolls a half step over
 
     def expected(self, task: str) -> float:
-        """This run's mean minutes for the task once it has one (unless adapt is off), else the seed, else the
-        seeds' mean."""
-        if self.adapt and self.seen.get(task):
-            return statistics.mean(self.seen[task])
+        """Mean minutes of the task's trials in the previous step's rollout (unless adapt is off), else the seed,
+        else the seeds' mean."""
+        if self.adapt and self.previous.get(task):
+            return statistics.mean(self.previous[task])
         return self.seed.get(task, statistics.mean(self.seed.values()) if self.seed else 0.0)
+
+    def source(self, task: str) -> str:
+        """Where expected() gets the task's minutes: the previous step, the seed file, or the seeds' mean."""
+        if self.adapt and self.previous.get(task):
+            return "previous_step"
+        return "seed" if task in self.seed else "seed_mean"
+
+    def _busy(self) -> bool:
+        return bool(self.waiting) or any(n < self.slots for n in self.free.values())
+
+    def _maybe_new_step(self) -> None:
+        """Caller holds the lock. The running step's minutes become the previous step's once the pool has been
+        empty for step_gap seconds; a task the finished step didn't run keeps its earlier minutes."""
+        if self.released and self.current and not self._busy() and time.time() - self.idle_since >= self.step_gap:
+            self.previous = {**self.previous, **self.current}
+            self.current = {}
+            self._save_history()
 
     def acquire(self, task: str, avoid: set[str] = frozenset()) -> str:
         """Block until this trial is the longest waiting one and a box has a slot; returns the box."""
         with self.cv:
+            self._maybe_new_step()
             entry = (-self.expected(task), next(self.seq))
             heapq.heappush(self.waiting, entry)
             while self.waiting[0] != entry or not self._open(avoid):
@@ -52,6 +87,10 @@ class Pool:
             heapq.heappop(self.waiting)
             box = max(self._open(avoid), key=self.free.get)   # least-loaded box
             self.free[box] -= 1
+            self.granted[threading.get_ident()] = {         # the decision, for the trial's log row
+                "expected_min": round(-entry[0], 3), "expected_src": self.source(task),
+                "queue_seq": entry[1], "waiting_after": len(self.waiting),
+                "running_after": sum(self.slots - n for n in self.free.values())}
             self.cv.notify_all()
             return box
 
@@ -62,8 +101,21 @@ class Pool:
         with self.cv:
             self.free[box] += 1
             if task is not None and minutes is not None:
-                self.seen.setdefault(task, []).append(minutes)
+                self.current.setdefault(task, []).append(minutes)
+                self.released = True
+                self._save_history()
+            if not self._busy():
+                self.idle_since = time.time()
             self.cv.notify_all()
+
+    def _save_history(self) -> None:
+        """Atomic write, so a preemption mid-write leaves the previous file (caller holds the lock)."""
+        if not self.history:
+            return
+        tmp = f"{self.history}.tmp"
+        with open(tmp, "w") as f:
+            json.dump({"previous": self.previous, "current": self.current}, f)
+        os.replace(tmp, self.history)
 
     def status(self) -> dict:
         with self.cv:
@@ -115,12 +167,15 @@ class Dispatcher:
                 reply = error_reply(f"{box}: {e!r}")
             else:
                 self.pool.release(box, task, (time.time() - start) / 60)
-            self.record(task, box, queued, start, reply)
+            self.record(task, box, queued, start, reply, self.pool.granted.pop(threading.get_ident(), {}))
             return reply
 
-    def record(self, task: str, box: str, queued: float, start: float, reply: dict) -> None:
+    def record(self, task: str, box: str, queued: float, start: float, reply: dict, decision: dict | None = None) -> None:
+        """One row per trial, with the priority it was started on (expected minutes and where they came from,
+        queue order, queue and slot occupancy at the start), so ordering policies can be compared afterwards."""
         row = {"task": task, "box": box, "queued": round(queued, 3), "start": round(start, 3),
-               "end": round(time.time(), 3), "reward": reply.get("reward"), "exit_status": reply.get("exit_status")}
+               "end": round(time.time(), 3), "reward": reply.get("reward"), "exit_status": reply.get("exit_status"),
+               **(decision or {})}
         with self.lock:
             self.done += 1
             if self.log_path:
@@ -193,12 +248,16 @@ def main(argv=None):
     p.add_argument("--slots", type=int, default=32, help="trials at once per box (= its --max-concurrent)")
     p.add_argument("--minutes", help="JSON {task: expected minutes}; longest first")
     p.add_argument("--fixed-order", action="store_true",
-                   help="keep the --minutes order (e.g. time limits) instead of switching to this run's mean minutes")
+                   help="keep the --minutes order (e.g. time limits) instead of the previous step's mean minutes")
+    p.add_argument("--history", help="JSON {previous: {task: [minutes]}, current: {...}}: loaded at start, rewritten "
+                   "after every trial, so priorities come from the previous step across restarts and runs")
+    p.add_argument("--step-gap", type=float, default=120.0,
+                   help="seconds with nothing running or waiting that mark the end of a step's rollout")
     p.add_argument("--log", help="JSONL, one row per finished trial")
     p.add_argument("--port", type=int, default=PORT)
     a = p.parse_args(argv)
     minutes = json.load(open(a.minutes)) if a.minutes else {}
-    pool = Pool(a.backends.split(","), a.slots, minutes, adapt=not a.fixed_order)
+    pool = Pool(a.backends.split(","), a.slots, minutes, adapt=not a.fixed_order, history=a.history, step_gap=a.step_gap)
     server = Server(("127.0.0.1", a.port), make_handler(Dispatcher(pool, a.log)))
     print(f"dispatching to {a.backends} ({a.slots} each) on 127.0.0.1:{a.port}", flush=True)
     server.serve_forever()

@@ -35,6 +35,33 @@ def test_failed_listing_keeps_counting_and_a_reappearing_id_reopens():
     assert ledger["n"]["end"] == 3600
 
 
+def test_a_restarted_instance_is_billed_from_its_restart_not_its_creation():
+    """Nebius stop/start keeps the id and the creation time: the stopped hours must not be billed."""
+    ledger, n = {}, {"n": {"rate": 14.0, "start": 0.0, "cloud": "nebius"}}
+    bg.update(ledger, "nebius", n, now=3600)                       # ran 1 h
+    bg.update(ledger, "nebius", {}, now=3660)                      # stopped
+    bg.update(ledger, "nebius", n, now=10 * 3600, poll=60)          # started again 9 h later
+    bg.update(ledger, "nebius", n, now=11 * 3600, poll=60)
+    assert ledger["n"]["end"] == 3600 and len(ledger) == 2
+    assert bg.spend(ledger, 0) == pytest.approx(14.0 * (1 + 1 + 60 / 3600))
+    second = ledger[f"n@{10 * 3600}"]
+    assert second["id"] == "n" and second["end"] is None
+    bg.update(ledger, "nebius", {}, now=11 * 3600 + 60)
+    assert second["end"] == 11 * 3600
+
+
+def test_kill_uses_the_instance_id_of_a_restart_entry(tmp_path, monkeypatch):
+    calls = []
+    monkeypatch.setattr(bg.subprocess, "run", lambda cmd, **kw: calls.append(cmd))
+    monkeypatch.setattr(bg, "nebius_cmd", lambda: ["nebius"])
+    monkeypatch.setattr(bg, "nebius_live", lambda: {})
+    monkeypatch.setattr(bg, "ec2_live", lambda: {})
+    ledger = {"n": {"rate": 1, "start": 0, "cloud": "nebius", "id": "n", "end": 5, "last_seen": 5},
+              "n@99": {"rate": 1, "start": 39, "cloud": "nebius", "id": "n", "end": None, "last_seen": 99}}
+    assert bg.kill(ledger)
+    assert [c[-1] for c in calls] == ["n"]
+
+
 def test_rates_and_creation_times_come_from_the_listings(tmp_path, monkeypatch):
     fake = fake_clis(tmp_path, nebius=[instance("ci-1", "gpu-h200-sxm", "1gpu-16vcpu-200gb", hours_ago=2)],
                      ec2=[["i-1", "m7a.8xlarge", hours_ago(1)]])
@@ -42,6 +69,24 @@ def test_rates_and_creation_times_come_from_the_listings(tmp_path, monkeypatch):
     n, e = bg.nebius_live(), bg.ec2_live()
     assert n["ci-1"]["rate"] == 5.4 and abs(time.time() - n["ci-1"]["start"] - 7200) < 60
     assert e["i-1"]["rate"] == 1.85 and abs(time.time() - e["i-1"]["start"] - 3600) < 60
+
+
+def test_instances_waiting_for_hardware_or_stopped_are_not_billed(tmp_path, monkeypatch):
+    fake = fake_clis(tmp_path, nebius=[instance("run", "gpu-b300-sxm", "8gpu-192vcpu-2768gb", 1, "RUNNING"),
+                                       instance("wait", "gpu-b300-sxm", "8gpu-192vcpu-2768gb", 0.1, "STARTING"),
+                                       instance("fail", "gpu-b300-sxm", "8gpu-192vcpu-2768gb", 0.1, "STOPPED")], ec2=[])
+    monkeypatch.setenv("PATH", f"{fake}:{os.environ['PATH']}")
+    n = bg.nebius_live()
+    assert set(n) == {"run"} and n["run"]["rate"] == pytest.approx(78.0)
+
+
+def test_preemptible_instances_are_billed_at_the_spot_rate(tmp_path, monkeypatch):
+    spot = instance("spot", "gpu-h100-sxm", "8gpu-128vcpu-1600gb", 1, "RUNNING")
+    spot["spec"]["preemptible"] = {"on_preemption": "STOP"}
+    fake = fake_clis(tmp_path, nebius=[spot, instance("od", "gpu-h100-sxm", "8gpu-128vcpu-1600gb", 1, "RUNNING")], ec2=[])
+    monkeypatch.setenv("PATH", f"{fake}:{os.environ['PATH']}")
+    n = bg.nebius_live()
+    assert n["spot"]["rate"] == pytest.approx(14.0) and n["od"]["rate"] == pytest.approx(36.0)   # 8 x H100: $14/h preemptible
 
 
 def test_hard_cap_deletes_everything_and_exits(tmp_path):
@@ -76,9 +121,12 @@ def hours_ago(h: float) -> str:
     return time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(time.time() - h * 3600))
 
 
-def instance(iid, platform, preset, hours_ago):
-    return {"metadata": {"id": iid, "created_at": globals()["hours_ago"](hours_ago)},
+def instance(iid, platform, preset, hours_ago, state=None):
+    item = {"metadata": {"id": iid, "created_at": globals()["hours_ago"](hours_ago)},
             "spec": {"resources": {"platform": platform, "preset": preset}}}
+    if state:
+        item["status"] = {"state": state}
+    return item
 
 
 def fake_clis(tmp: Path, nebius: list, ec2: list) -> Path:

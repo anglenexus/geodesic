@@ -62,6 +62,9 @@ def lora(base: Path, out: Path) -> None:
     print(f"LORA_OK {out}")
 
 
+THINK_END = 99    # stands in for </think> (--opd-think-end-token-id); the random tokens are drawn from 100 up
+
+
 def rollout(base: Path, out: Path) -> None:
     from miles.utils.types import Sample
     vocab = json.loads((base / "config.json").read_text()).get("text_config", {}).get("vocab_size") or 151000
@@ -72,7 +75,10 @@ def rollout(base: Path, out: Path) -> None:
         response, mask = [], []
         for turn in range(3):                                         # reply (trained), observation (not)
             n_reply = 40 + 10 * turn + i
-            response += torch.randint(100, 20000, (n_reply,), generator=g).tolist(); mask += [1] * n_reply
+            run = torch.randint(100, 20000, (n_reply,), generator=g).tolist()
+            if turn < 2:                                              # thinking, </think>, reply; the last turn is
+                run[n_reply // 3] = THINK_END                         #   cut before its </think>: all thinking
+            response += run; mask += [1] * n_reply
             if turn < 2:
                 n_obs = 25
                 response += torch.randint(100, 20000, (n_obs,), generator=g).tolist(); mask += [0] * n_obs

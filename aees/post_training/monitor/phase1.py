@@ -1,5 +1,6 @@
 """Tracker for the rollout-only baseline (align_tmax_plan.md, Experiment 1): 20 tasks x 8 attempts of base
-Qwen3.6-27B, thinking on, 40 at a time through grpo/dispatch.py, served by 4 SGLang engines. No training.
+Qwen3.6-27B, thinking on, 40 at a time through grpo/dispatch.py, served by 4 SGLang engines. No training. Also the
+full TB 2.1 run (89 tasks x 5, optionally 8): --reference monitor/tb21_reference.json --planned 445.
 
     RUN=<run> python3 monitor/phase1.py [--port 8771] [--data /data]     # on the GPU host
     bash scripts/tunnel.sh user@host                                       # then http://localhost:8771
@@ -12,23 +13,42 @@ Read on every request to /status.json (cheap: trial folders are re-parsed only w
     $DATA/trials/$RUN/<task>__<stamp>__<id>/  Harbor trial folders, synced from the boxes every 60 s:
                                               result.json and agent/trajectory.json (model calls, tokens,
                                               120 s command interrupts)
+    $DATA/trials/$RUN/extend                  exists: extension to settings.json's extend_attempts requested
+    $DATA/monitor/$RUN/settings.json          the launcher's settings (attempts, extend_attempts, ...)
     monitor/phase1_reference.json             per-task references: Tmax's base model and our thinking-off run
+                                              (--reference monitor/tb21_reference.json: all 89 TB 2.1 tasks, with
+                                              the Tmax paper's TB 2.1 pass rate as the headline)
 Sampled every 10 s by a background thread:
     <dispatcher>/status                       live slots per box and the queue
     127.0.0.1:<port>/metrics                  each SGLang engine's Prometheus counters, gauges and latency
                                               histograms; every sample (with its derived tok/s, TTFT and ITL) is
                                               appended to $DATA/monitor/$RUN/serving.jsonl and read back at start
 Serves monitor/phase1.html, the snapshot at /status.json and a one-paragraph /summary.txt, on 127.0.0.1 only.
+GRPO runs, from a laptop (monitor/grpo_runs.py syncs the node's trial folders and dispatch.jsonl to --data and
+writes $DATA/monitor/$RUN/steps.json, the unix times of Miles' 'rollout K:' lines):
+    python3 monitor/phase1.py --run <run> --data ~/data/grpo_view --ssh user@node --sample-sec 60 \
+        --engine-events /data/ckpt/<run>/events/inference_controller.jsonl --port 8792
+--ssh samples the dispatcher's /status and every SGLang engine's /metrics (the engine URLs from Miles' inference
+controller events) with one read-only ssh command per --sample-sec. /status.json?step=K (the page: /?step=K) is one
+rollout: trials queued after rollout K-1's line and up to rollout K's (the open step: since the last line), the
+engine samples in that window, and the dispatcher's live counts only for the open step.
+
+Tabs (one page for several runs, never replacing an earlier one): --tab <name>=<url> adds another tracker (e.g. a
+GPU node's, through a tunnel) as a tab; /tabs.json lists them, this run first, and /status.json?tab=<name> proxies
+that tracker's snapshot, falling back to the last one it answered with (marked stale) when it doesn't answer.
 finish.sh keeps the last /status.json; the page opens it with "Open snapshot". Standard library only.
 """
 from __future__ import annotations
 
 import argparse
 import ast
+import calendar
 import json
 import math
 import os
 import statistics
+import subprocess
+import sys
 import threading
 import time
 import urllib.request
@@ -36,6 +56,9 @@ from collections import deque
 from datetime import datetime
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+from grpo.infra_filter import infra_cause  # noqa: E402  the trainer's rule for which attempts are left out
 
 HERE = Path(__file__).resolve().parent                 # post_training/monitor
 PORT = 8771
@@ -48,6 +71,7 @@ MAX_CALLS = 64                                         # Tmax's step limit: a tr
 INTERRUPT = "Command timed out after 120 seconds and was interrupted"   # grpo/command_timeout.patch's note
 TMAX_OVERALL = {"passed": 24, "n": 100}                # Tmax base Qwen3.6-27B on our 20 tasks (thinking on)
 NOTHINK_OVERALL = {"passed": 117, "n": 480}            # auxr_1103_0033 steps 1-3 (thinking off)
+TMAX_RECORDS = "Tmax released eval, TB 2.0"            # label of the per-task and record-derived references
 
 # Prometheus names differ across SGLang versions: the first one an engine exports is used.
 GEN_TOKENS = ("sglang:generation_tokens_total", "sglang:generation_tokens")
@@ -72,6 +96,28 @@ def context_stop(row: dict) -> bool:
     exc = (row.get("agent_metrics") or {}).get("exception_type", "")
     return row.get("exit_status") == "SequenceLengthLimitExceeded" or exc == "ContextLengthExceededError"
 
+CONTEXT_STOP_LINE = "Context limit reached: agent stops"   # Terminus-2's log line when it stops at the context
+
+
+TRUNCATED_LINE = "hit max_tokens limit"              # Terminus-2's log line for a call cut at max_tokens
+
+
+def max_tokens(folder: Path, default: int = 16384) -> int:
+    """The trial's per-call max_tokens (config.json, agent kwargs)."""
+    try:
+        c = json.loads((folder / "config.json").read_text())
+        return int(c["agent"]["kwargs"]["llm_call_kwargs"]["max_tokens"])
+    except (OSError, ValueError, KeyError, TypeError):
+        return default
+
+
+def folder_context_stops(folders: list[dict] | None) -> tuple[int, int]:
+    """(stops, passed) over finished trial folders whose agent stopped at the context and was graded. These rows
+    exit as Submitted or TimeLimitExceeded, so context_stop() can't see them; the two kinds never overlap."""
+    fs = [f for f in folders or [] if f["finished"] and f.get("context_stop")]
+    return len(fs), sum((f["reward"] or 0) > 0 for f in fs)
+
+
 def jsonl_rows(path: Path) -> list[dict]:
     """Whole lines of a JSONL file that's still being appended to; [] if it doesn't exist."""
     try:
@@ -87,9 +133,39 @@ def jsonl_rows(path: Path) -> list[dict]:
     return rows
 
 
+def attach_folders(rows: list[dict], folders: list[dict]) -> None:
+    """Each dispatcher row gets its trial folder's context stop and exception (type and message), which the row
+    itself doesn't carry: the folder of the same task whose trial started closest to the row's start, within the
+    row's span (the agent server starts the trial when the dispatcher sends it). Rows without a folder get nothing."""
+    free: dict[str, list[dict]] = {}
+    for f in folders:
+        if f.get("trial_start"):
+            free.setdefault(f["task"], []).append(f)
+    for r in sorted(rows, key=lambda r: r.get("start") or 0):
+        start = r.get("start")
+        if not start:
+            continue
+        cands = [f for f in free.get(r.get("task"), []) if start - 5 <= f["trial_start"] <= (r.get("end") or start) + 5]
+        if cands:
+            f = min(cands, key=lambda f: abs(f["trial_start"] - start))
+            free[r["task"]].remove(f)
+            r.update(context_stop=bool(f.get("context_stop")), exception=f.get("exception"),
+                     exception_message=f.get("exception_message"))
+
+
+def infra(row: dict) -> str | None:
+    """Why a finished trial is an infrastructure failure, or None: its reward stands. grpo/infra_filter.py's rule,
+    the one the trainer applies, on the row's exit status and the exception attach_folders() gave it (or the
+    driver's agent_metrics)."""
+    metrics = dict(row.get("agent_metrics") or {})
+    if row.get("exception") is not None:
+        metrics.update(exception_type=row["exception"], exception_message=row.get("exception_message") or "")
+    return infra_cause({"exit_status": row.get("exit_status"), "agent_metrics": metrics})
+
+
 def is_infra(row: dict) -> bool:
-    """"Error: ..." exit statuses are the driver's, dispatcher's or agent server's failures, not the model's."""
-    return str(row.get("exit_status") or "").startswith("Error")
+    """Not the model's failure: the driver, dispatcher, agent server or sandbox failed (infra())."""
+    return infra(row) is not None
 
 
 def passed(row: dict) -> bool:
@@ -151,6 +227,7 @@ def trajectory_stats(steps: list, start: float | None = None) -> dict:
     time (Terminus-2 logs a step after its commands ran). model_s/cmd_s are None when no agent step has a usable gap."""
     calls, prompt, comp, call_tokens, commands, interrupts = 0, 0, 0, [], 0, 0
     model_s, cmd_s, timed, prev = 0.0, 0.0, False, start
+    thinking, parse_errors, inline_think = 0, 0, 0
     for s in steps if isinstance(steps, list) else []:
         if not isinstance(s, dict):
             continue
@@ -162,6 +239,10 @@ def trajectory_stats(steps: list, start: float | None = None) -> dict:
             prev = max(prev or 0, ts or 0) or None     # time only moves forward from the agent's start
             continue
         calls += 1
+        thinking += bool(str(s.get("reasoning_content") or "").strip())
+        if s.get("tool_calls") is None:                  # recorded raw: terminus-2 could not parse the reply
+            parse_errors += 1
+            inline_think += "</think>" in str(s.get("message") or "")   # thinking left in the reply (no parser)
         m = literal(s.get("metrics"))
         if isinstance(m, dict):
             p, c = m.get("prompt_tokens"), m.get("completion_tokens")
@@ -183,15 +264,19 @@ def trajectory_stats(steps: list, start: float | None = None) -> dict:
         prev = max(prev or 0, ts or 0) or None
     return {"calls": calls, "prompt_tokens": prompt, "completion_tokens": comp, "call_tokens": call_tokens,
             "commands": commands, "interrupts": interrupts,
-            "model_s": model_s if timed else None, "cmd_s": cmd_s if timed else None}
+            "model_s": model_s if timed else None, "cmd_s": cmd_s if timed else None,
+            "thinking_calls": thinking, "parse_errors": parse_errors, "inline_think": inline_think}
 
 
 def trial_folder(folder: Path) -> dict:
-    """One trial folder -> {"folder", "task", "finished", "reward", "exception", "start", "end", "agent_min",
-    "other_s", **trajectory_stats}. other_s = agent time - model-call time - command time (setup, parsing, gaps).
+    """One trial folder -> {"folder", "task", "finished", "reward", "exception", "exception_message", "trial_start",
+    "start", "end", "agent_min",
+    "trial_min", "other_s", **trajectory_stats}. trial_min = the whole trial (sandbox setup, agent, verifier): the
+    rollout time a slot is held. other_s = agent time - model-call time - command time (setup, parsing, gaps).
     Missing or half-synced files give what's there (a running trial: finished False)."""
     row = {"folder": folder.name, "task": folder.name.split("__")[0], "finished": False, "reward": None,
-           "exception": None, "start": None, "end": None, "agent_min": None}
+           "exception": None, "exception_message": None, "trial_start": None, "start": None, "end": None,
+           "agent_min": None, "trial_min": None}
     try:
         r = json.loads((folder / "result.json").read_text())
     except (OSError, ValueError):
@@ -199,17 +284,32 @@ def trial_folder(folder: Path) -> dict:
     if isinstance(r, dict):
         row["task"] = str(r.get("task_name") or row["task"]).split("/")[-1]
         row["exception"] = (r.get("exception_info") or {}).get("exception_type")
+        row["exception_message"] = ((r.get("exception_info") or {}).get("exception_message") or "")[:500] or None
         row["reward"] = ((r.get("verifier_result") or {}).get("rewards") or {}).get("reward")
         ae = r.get("agent_execution") or {}
         row["start"], row["end"] = _unix(ae.get("started_at")), _unix(ae.get("finished_at"))
         if row["start"] and row["end"]:
             row["agent_min"] = (row["end"] - row["start"]) / 60
+        t0, t1 = _unix(r.get("started_at")), _unix(r.get("finished_at"))
+        row["trial_start"] = t0
+        if t0 and t1:
+            row["trial_min"] = (t1 - t0) / 60
         row["finished"] = bool(r.get("finished_at") or r.get("verifier_result") or r.get("exception_info"))
     try:
         traj = json.loads((folder / "agent" / "trajectory.json").read_text())
     except (OSError, ValueError):
         traj = None
     row.update(trajectory_stats(traj.get("steps") if isinstance(traj, dict) else [], row["start"]))
+    try:
+        log = (folder / "trial.log").read_text(errors="ignore")
+    except OSError:
+        log = ""
+    row["context_stop"] = CONTEXT_STOP_LINE in log     # graded context stop (HARBOR_TERMINUS_2_STOP_AT_CONTEXT=1)
+    # Calls cut at max_tokens never reach the trajectory, but the engine generated (and the agent waited for) every
+    # token: count them, so output tokens and tok/s match what was served.
+    row["truncated"] = log.count(TRUNCATED_LINE)
+    if row["truncated"]:
+        row["completion_tokens"] = (row.get("completion_tokens") or 0) + row["truncated"] * max_tokens(folder)
     row["other_s"] = None
     if row["agent_min"] is not None and row["model_s"] is not None:
         row["other_s"] = max(0.0, row["agent_min"] * 60 - row["model_s"] - row["cmd_s"])
@@ -286,30 +386,50 @@ def progress(rows: list[dict], live: dict | None, planned: int, now: float) -> d
 
 
 def outcomes(rows: list[dict]) -> dict:
-    """Counts by exit status; "Error: ..." statuses are infrastructure errors, listed apart and not scored."""
-    model, infra = {}, {}
+    """Counts by exit status; infrastructure failures (infra()) are listed apart, by cause, and not scored."""
+    model, infra_ = {}, {}
     for r in rows:
-        status = str(r.get("exit_status") or "unknown")
-        side = infra if is_infra(r) else model
-        side[status] = side.get(status, 0) + 1
+        cause = infra(r)
+        side, key = (infra_, cause) if cause else (model, str(r.get("exit_status") or "unknown"))
+        side[key] = side.get(key, 0) + 1
     scored = [r for r in rows if not is_infra(r)]
     return {"by_status": dict(sorted(model.items(), key=lambda kv: -kv[1])),
-            "infra": dict(sorted(infra.items(), key=lambda kv: -kv[1])),
-            "scored": len(scored), "infra_total": sum(infra.values()),
+            "infra": dict(sorted(infra_.items(), key=lambda kv: -kv[1])),
+            "scored": len(scored), "infra_total": sum(infra_.values()),
             "passed": sum(passed(r) for r in scored),
             "passed_by_status": {s: sum(passed(r) for r in scored if str(r.get("exit_status")) == s) for s in model}}
 
 
-def overall(rows: list[dict]) -> dict:
+def ref_sum(reference: dict, key: str, default: dict) -> dict:
+    """Passed/n summed over the reference tasks that have `key` (the 20-task constants when none do), with the
+    number of tasks it covers."""
+    rs = [v[key] for v in (reference or {}).values() if isinstance(v, dict) and (v.get(key) or {}).get("n")]
+    k, n = (sum(r["passed"] for r in rs), sum(r["n"] for r in rs)) if rs else (default["passed"], default["n"])
+    return {"passed": k, "n": n, "rate": k / n, "tasks": len(rs) if rs else 20}
+
+
+def overall(rows: list[dict], reference: dict | None = None, ref_overall: dict | None = None,
+            folders: list[dict] | None = None) -> dict:
+    """Pass/timeout/context-stop rates of the scored rows. "tmax" is the headline pass-rate reference: the Tmax
+    paper's number when the reference has one (tmax_paper), else the released records over the reference tasks;
+    "tmax_records" is always the latter."""
     scored = [r for r in rows if not is_infra(r)]
     k = sum(passed(r) for r in scored)
     timeouts = sum(r.get("exit_status") == "TimeLimitExceeded" for r in scored)
-    seqlen = sum(map(context_stop, scored))
+    graded, graded_passed = folder_context_stops(folders)
+    seqlen = sum(map(context_stop, scored)) + graded
+    ntasks = len(reference) if reference else 20
+    records = {**ref_sum(reference, "tmax", TMAX_OVERALL), "label": f"{TMAX_RECORDS}, "
+               + ("our 20 tasks" if ntasks == 20 else f"{ntasks} tasks")}
+    paper = (ref_overall or {}).get("tmax_paper") or {}
+    tmax = {"passed": None, "n": None, "rate": paper["pass_rate"], "pm": paper.get("pass_rate_pm"),
+            "label": paper.get("label", "Tmax paper")} if paper.get("pass_rate") is not None else records
+    nothink = ref_sum(reference, "ours_nothink", NOTHINK_OVERALL)
+    nothink["label"] = "thinking off" + ("" if nothink["tasks"] >= ntasks else f", our {nothink['tasks']} tasks only")
     return {"scored": len(scored), "passed": k, "pass_rate": rate(k, len(scored)),
             "timeouts": timeouts, "timeout_rate": rate(timeouts, len(scored)),
-            "seqlen": seqlen, "seqlen_rate": rate(seqlen, len(scored)),
-            "tmax": {**TMAX_OVERALL, "rate": TMAX_OVERALL["passed"] / TMAX_OVERALL["n"]},
-            "ours_nothink": {**NOTHINK_OVERALL, "rate": NOTHINK_OVERALL["passed"] / NOTHINK_OVERALL["n"]}}
+            "seqlen": seqlen, "seqlen_rate": rate(seqlen, len(scored)), "seqlen_graded_passed": graded_passed,
+            "tmax": tmax, "tmax_records": records, "ours_nothink": nothink}
 
 
 def used(f: dict) -> bool:
@@ -333,13 +453,16 @@ def per_task(rows: list[dict], folders: list[dict], reference: dict) -> list[dic
             "task": task, "limit_min": ref.get("limit_min"), "done": len(rs), "scored": len(scored),
             "passed": k, "pass_rate": rate(k, len(scored)), "infra": len(rs) - len(scored),
             "timeouts": sum(r.get("exit_status") == "TimeLimitExceeded" for r in scored),
-            "seqlen": sum(map(context_stop, scored)),
+            "seqlen": sum(map(context_stop, scored))
+                      + folder_context_stops([f for f in folders if f["task"] == task])[0],
             "results": [("pass" if passed(r) else "timeout" if r.get("exit_status") == "TimeLimitExceeded"
                          else "fail") for r in sorted(scored, key=lambda r: r.get("end") or 0)],
             "trials_parsed": len(fs), "stopped_64": sum(f["calls"] >= MAX_CALLS for f in fs),
             "calls_median": quantile([f["calls"] for f in fs], 0.5),
             "interrupts": sum(f["interrupts"] for f in fs),
             "agent_min_median": quantile([f["agent_min"] for f in fs], 0.5),
+            "rollout_min_mean": describe([f["trial_min"] for f in fs])["mean"],
+            "rollout_n": sum(f["trial_min"] is not None for f in fs),
             "commands": sum(f["commands"] for f in fs), "calls_mean": describe([f["calls"] for f in fs])["mean"],
             "output_tokens_median": quantile([f["completion_tokens"] for f in fs], 0.5),
             **tok_rates(fs), "tmax": ref.get("tmax"), "ours_nothink": ref.get("ours_nothink")})
@@ -366,6 +489,18 @@ def outcome_medians(fs: list[dict]) -> dict:
             "commands": quantile([f["commands"] for f in fs], 0.5),
             "agent_min": quantile([f["agent_min"] for f in fs], 0.5),
             "output_tokens": quantile([f["completion_tokens"] for f in fs], 0.5)}
+
+
+def attempts(settings: dict | None, extend_file: Path, planned: int) -> dict:
+    """Attempts per task from settings.json, whether the extension to extend_attempts was requested (the driver's
+    extend file exists), and the trials planned: `planned` scaled to extend_attempts once requested."""
+    st = settings or {}
+    a, e = st.get("attempts"), st.get("extend_attempts")
+    a, e = (a if isinstance(a, int) and a > 0 else None), (e if isinstance(e, int) else None)
+    possible = bool(a and e and e > a)
+    requested = possible and extend_file.exists()
+    return {"attempts": a, "extend_attempts": e if possible else None, "extend_possible": possible,
+            "extend_requested": requested, "planned": round(planned * e / a) if requested else planned}
 
 
 def read_settings(path: Path | None) -> dict | None:
@@ -396,6 +531,12 @@ def behaviour(folders: list[dict]) -> dict:
             "any_interrupt": rate(sum(f["interrupts"] > 0 for f in fs), len(fs)),
             "interrupts": sum(f["interrupts"] for f in fs),
             "hit_64": rate(sum(f["calls"] >= MAX_CALLS for f in fs), len(fs)),
+            "truncated_calls": sum(f.get("truncated", 0) for f in fs),
+            # every call should carry its thinking (reasoning parser on); parse errors cost the agent a turn
+            "thinking_recorded": rate(sum(f.get("thinking_calls", 0) for f in fs), sum(f["calls"] for f in fs)),
+            "parse_error_rate": rate(sum(f.get("parse_errors", 0) for f in fs), sum(f["calls"] for f in fs)),
+            "inline_think_errors": sum(f.get("inline_think", 0) for f in fs),
+            "trials_truncated": rate(sum(f.get("truncated", 0) > 0 for f in fs), len(fs)),
             "per_trial": [{"task": f["task"], "calls": f["calls"], "output_tokens": f["completion_tokens"],
                            "interrupts": f["interrupts"], "agent_min": f["agent_min"], "commands": f["commands"],
                            "model_s": f.get("model_s"), "cmd_s": f.get("cmd_s"),
@@ -715,38 +856,146 @@ class Live:
                 self.sample()
             except Exception:                          # never let the sampler die; the page shows "no data"
                 pass
-            time.sleep(SAMPLE_SEC)
+            time.sleep(getattr(self, "interval", SAMPLE_SEC))
 
     def view(self) -> tuple[dict, dict | None, float | None]:
         with self.lock:
             return {p: list(h) for p, h in self.history.items()}, self.status, self.status_t
 
 
+class RemoteLive(Live):
+    """Live over ssh (a laptop following a GPU node): one read-only command per sample prints the dispatcher's
+    /status and the sglang: lines of each engine's /metrics. Engines are the server URLs in Miles' inference
+    controller events (recent lines), keyed by port; an engine that doesn't answer is sampled as down."""
+
+    def __init__(self, host: str, events: str, dispatcher: str, log: Path | None = None):
+        self.host, self.events = host, events
+        ports = []
+        if log is not None and log.exists():           # engines seen before a restart of this tracker
+            ports = sorted({ps[0] for line in log.read_text().splitlines() if (ps := decode_sample(line))})
+        super().__init__(ports, dispatcher, log)
+
+    def command(self) -> str:
+        return (f"for u in $(tail -n 400 {self.events} 2>/dev/null | grep -o '\"server_url\":\"[^\"]*\"' | "
+                f"cut -d'\"' -f4 | sort -u); do echo \"##ENGINE $u\"; if m=$(curl -sf -m 5 $u/metrics); then "
+                f"printf '%s\\n' \"$m\" | grep '^sglang:'; else echo '##DOWN'; fi; done; echo '##DISPATCH'; "
+                f"curl -s -m 5 {self.dispatcher}/status || true")
+
+    def sample(self) -> None:
+        r = subprocess.run(["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=10", "-x", self.host, self.command()],
+                           capture_output=True, text=True, timeout=120)
+        t = time.time()
+        if r.returncode != 0:
+            with self.lock:
+                self.status, self.status_t = None, t
+            return
+        reads, status, key, buf = {}, None, None, []
+        for line in r.stdout.splitlines() + ["##END"]:
+            if line.startswith("##"):
+                if key == "dispatch":
+                    try:
+                        status = json.loads("\n".join(buf))
+                    except ValueError:
+                        status = None
+                elif key is not None:
+                    reads[key] = engine_sample(None if "##DOWN" in buf else "\n".join(buf) + "\n", t)
+                key, buf = None, []
+                if line.startswith("##ENGINE "):
+                    try:
+                        key = int(line.rsplit(":", 1)[1].strip("/"))
+                    except ValueError:
+                        key = None
+                elif line == "##DISPATCH":
+                    key = "dispatch"
+            else:
+                buf.append(line)
+        lines = []
+        with self.lock:
+            for p, s in reads.items():
+                h = self.history.setdefault(p, deque(maxlen=HISTORY))
+                h.append(s)
+                s["d"] = derive(list(h)[-HISTORY:])
+                lines.append(encode_sample(p, s))
+            self.status, self.status_t = (status if isinstance(status, dict) else None), t
+        if self.log is not None and lines:
+            self.log.parent.mkdir(parents=True, exist_ok=True)
+            with self.log.open("a") as f:
+                f.write("".join(x + "\n" for x in lines))
+
+
+def folder_start(name: str) -> float | None:
+    """'<task>__<YYYYmmdd-HHMMSS>__<id>' (UTC start) -> unix seconds."""
+    try:
+        return calendar.timegm(time.strptime(name.rsplit("__", 2)[1], "%Y%m%d-%H%M%S"))
+    except (IndexError, ValueError):
+        return None
+
+
+def step_window(ends: list[float], step: int) -> tuple[float, float, bool]:
+    """(after, up to, open) of GRPO step `step`: its trials were queued after rollout step-1's log line and up to
+    rollout step's (ends: those lines' unix times); the open step (no line yet) runs to now."""
+    lo = ends[step - 2] if 2 <= step <= len(ends) + 1 else float("-inf")
+    hi = ends[step - 1] if step <= len(ends) else float("inf")
+    return lo, hi, step > len(ends)
+
+
 class Tracker:
     def __init__(self, run: str, data: Path, live: Live, planned: int = PLANNED, reference: Path | None = None,
-                 settings: Path | None = None):
-        self.run, self.live, self.planned = run, live, planned
+                 settings: Path | None = None, step_planned: int = PLANNED):
+        self.run, self.live, self.planned, self.step_planned = run, live, planned, step_planned
+        self.steps_file = data / "monitor" / run / "steps.json"
         self.settings = settings or data / "monitor" / run / "settings.json"
         self.root = data / "trials" / run
         self.folders = Folders(self.root)
         ref = json.loads((reference or HERE / "phase1_reference.json").read_text())
         self.reference, self.reference_overall = ref["tasks"], ref.get("overall") or {}
+        self.reference_name = (reference or HERE / "phase1_reference.json").name
         self.lock = threading.Lock()                   # one snapshot at a time: Folders' cache isn't thread-safe
 
-    def snapshot(self) -> dict:
+    def snapshot(self, step: int | None = None) -> dict:
         with self.lock:
             now = time.time()
             rollouts, dispatch = jsonl_rows(self.root / "rollouts.jsonl"), jsonl_rows(self.root / "dispatch.jsonl")
             rows = merge_rows(rollouts, dispatch)
             folders = self.folders.refresh()
             history, status, status_t = self.live.view()
-            return {"run": self.run, "generated": now, "planned": self.planned,
+            settings = read_settings(self.settings)
+            att = attempts(settings, self.root / "extend", self.planned)
+            planned = att["planned"]
+            step_info = None
+            try:                                       # step boundaries and discarded windows, from grpo_runs.py
+                steps_json = json.loads(self.steps_file.read_text())
+            except (OSError, ValueError):
+                steps_json = {}
+            discard = [(float(x), float(y)) for x, y in (steps_json.get("discard") or [])] \
+                if isinstance(steps_json, dict) else []
+            if discard:                                # trials thrown away with a rerun step: never counted
+                gone = lambda t: t is not None and any(x <= t <= y for x, y in discard)
+                rows = [r for r in rows if not gone(r.get("queued") or r.get("start"))]
+                folders = [f for f in folders if not gone(folder_start(f["folder"]))]
+            attach_folders(rows, folders)              # context stops and exceptions, for infra() and the counts
+            if step is not None:                       # one GRPO rollout (step) of the run
+                try:
+                    ends = [float(x) for x in steps_json.get("ends", [])]
+                except (TypeError, ValueError, AttributeError):
+                    ends = []
+                lo, hi, is_open = step_window(ends, step)
+                inside = lambda t: t is not None and lo < t <= hi
+                rows = [r for r in rows if inside(r.get("queued") or r.get("start"))]
+                folders = [f for f in folders if inside(folder_start(f["folder"]))]
+                history = {p: [x for x in h if lo < x["t"] <= hi] for p, h in history.items()}
+                status = status if is_open else None
+                planned = self.step_planned
+                step_info = {"step": step, "logged": len(ends), "open": is_open,
+                             "after": None if math.isinf(lo) else lo, "until": None if math.isinf(hi) else hi}
+            return {"run": self.run, "generated": now, "planned": planned, "step": step_info,
                     "sources": {"rollouts": len(rollouts), "dispatch": len(dispatch), "folders": len(folders),
-                                "dispatcher_t": status_t},
-                    "progress": progress(rows, status, self.planned, now), "outcomes": outcomes(rows),
-                    "overall": overall(rows), "tasks": per_task(rows, folders, self.reference),
+                                "dispatcher_t": status_t, "reference": self.reference_name},
+                    "progress": progress(rows, status, planned, now), "outcomes": outcomes(rows),
+                    "overall": overall(rows, self.reference, self.reference_overall, folders),
+                    "tasks": per_task(rows, folders, self.reference),
                     "behaviour": behaviour(folders), "serving": serving(history),
-                    "reference": self.reference_overall, "settings": read_settings(self.settings)}
+                    "reference": self.reference_overall, "settings": settings, "attempts": att}
 
 
 def summary_text(s: dict) -> str:
@@ -758,11 +1007,20 @@ def summary_text(s: dict) -> str:
     tm = (s.get("reference") or {}).get("tmax") or {}
     d = p.get("dispatcher")
     live = f"{d['running']} running, {d['waiting']} waiting" if d else "dispatcher not answering"
+    t = o["tmax"]
+    pm = f" ± {100 * t['pm']:.1f}" if t.get("pm") else ""
+    head = (f"vs Tmax {pc(t['rate'])}" if t.get("n") is not None else              # released records
+            f"vs {t.get('label', 'Tmax')} {pc(t['rate'])}{pm} (released records {pc(o['tmax_records']['rate'])})")
+    att = s.get("attempts") or {}
+    ext = (f"; extension to {att['extend_attempts']} attempts "
+           + ("requested" if att["extend_requested"] else "not requested")) if att.get("extend_possible") else ""
     return (f"{s['run']}: {p['done']}/{p['planned']} trials done ({live}; {o['scored']} scored, "
-            f"{s['outcomes']['infra_total']} infra errors). Pass rate {pc(o['pass_rate'])} ({o['passed']}/{o['scored']}) "
-            f"vs Tmax {pc(tm.get('pass_rate', o['tmax']['rate']))}, thinking-off {pc(o['ours_nothink']['rate'])}. "
+            f"{s['outcomes']['infra_total']} infra errors{ext}). Pass rate {pc(o['pass_rate'])} ({o['passed']}/{o['scored']}) "
+            f"{head}, {o['ours_nothink']['label']} {pc(o['ours_nothink']['rate'])}. "
             f"Timeouts {pc(o['timeout_rate'])} (Tmax {pc(tm.get('timeout_rate'))}), context limit {o['seqlen']}, "
             f"64-call stops {pc(b['hit_64'])}, 120 s interrupts {b['interrupts']}. "
+            f"Thinking recorded on {pc(b.get('thinking_recorded'))} of calls; parse errors {pc(b.get('parse_error_rate'))} "
+            f"({b.get('inline_think_errors', 0)} with thinking left in the reply). "
             f"Median model calls {f(b['calls']['median'], 1)} (Tmax {f((tm.get('steps') or {}).get('median'), 1)}), "
             f"median agent min {f(b['agent_min']['median'], 1)} (Tmax {f((tm.get('agent_min') or {}).get('median'), 1)}). "
             f"Per-agent output tok/s during calls {f(b['tok_s_calls'], 1)} (Tmax {f(tm.get('tok_s_per_agent_during_calls'), 1)}), "
@@ -772,14 +1030,57 @@ def summary_text(s: dict) -> str:
             f"{sv['up']}/{len(sv['engines'])} engines up.\n")
 
 
-def make_handler(tracker: Tracker):
-    """Routes: / -> monitor/phase1.html, /status.json -> a fresh snapshot, /summary.txt -> one paragraph of it."""
+class RemoteTabs:
+    """Other trackers shown as tabs: name -> URL, with the last snapshot each answered with."""
+
+    def __init__(self, tabs: dict[str, str], timeout: float = 10.0):
+        self.urls, self.timeout, self.last = dict(tabs), timeout, {}
+
+    def snapshot(self, name: str) -> dict | None:
+        if name not in self.urls:
+            return None
+        try:
+            with urllib.request.urlopen(self.urls[name].rstrip("/") + "/status.json", timeout=self.timeout) as r:
+                snap = json.loads(r.read())
+            self.last[name] = snap
+            return snap
+        except Exception as e:                         # not answering: the last good snapshot, marked stale
+            old = self.last.get(name)
+            return {**old, "stale": f"{type(e).__name__}: {e}"} if old else {"error": f"{name} not answering: {e}"}
+
+
+def parse_tabs(specs: list[str]) -> dict[str, str]:
+    tabs = {}
+    for spec in specs:
+        name, _, url = spec.partition("=")
+        if not name or not url.startswith("http"):
+            raise ValueError(f"--tab wants <name>=<http url>, got {spec!r}")
+        tabs[name] = url
+    return tabs
+
+
+def make_handler(tracker: Tracker, remote: RemoteTabs | None = None):
+    """Routes: / -> monitor/phase1.html, /status.json -> a fresh snapshot (?tab=<name>: another tracker's),
+    /tabs.json -> the tabs, this run first, /summary.txt -> one paragraph of this run's snapshot."""
+    remote = remote or RemoteTabs({})
 
     class Handler(BaseHTTPRequestHandler):
         def do_GET(self):
-            path = self.path.split("?")[0]
+            path, _, query = self.path.partition("?")
+            params = dict(q.split("=", 1) for q in query.split("&") if "=" in q)
+            tab, step = params.get("tab", ""), params.get("step", "")
+            step = int(step) if step.isdigit() and int(step) > 0 else None     # one GRPO step's rollout
             if path == "/":
                 body, kind = (HERE / "phase1.html").read_bytes(), "text/html; charset=utf-8"
+            elif path == "/tabs.json":
+                body, kind = json.dumps({"tabs": [tracker.run, *remote.urls]}).encode(), "application/json"
+            elif path == "/status.json" and tab and tab != tracker.run:
+                snap = remote.snapshot(tab)
+                if snap is None:
+                    return self.send_error(404)
+                body, kind = json.dumps(snap).encode(), "application/json"
+            elif path == "/status.json" and step is not None:
+                body, kind = json.dumps(tracker.snapshot(step)).encode(), "application/json"
             elif path == "/status.json":
                 body, kind = json.dumps(tracker.snapshot()).encode(), "application/json"
             elif path == "/summary.txt":
@@ -804,21 +1105,35 @@ def main(argv=None):
     ap.add_argument("--run", default=os.environ.get("RUN"), help="run name: $DATA/trials/<run> (env RUN)")
     ap.add_argument("--data", type=Path, default=Path(os.environ.get("DATA", "/data")))
     ap.add_argument("--port", type=int, default=PORT)
-    ap.add_argument("--planned", type=int, default=PLANNED, help="trials in the run (20 tasks x 8)")
+    ap.add_argument("--planned", type=int, default=PLANNED, help="trials in the run (20 tasks x 8); scaled to "
+                    "settings.json's extend_attempts once $DATA/trials/$RUN/extend exists")
     ap.add_argument("--engine-ports", default="30001,30002,30003,30004", help="SGLang ports on this host")
     ap.add_argument("--dispatcher", default="http://127.0.0.1:11000")
-    ap.add_argument("--reference", type=Path, default=HERE / "phase1_reference.json")
+    ap.add_argument("--reference", type=Path, default=HERE / "phase1_reference.json",
+                    help="per-task references; monitor/tb21_reference.json for all 89 TB 2.1 tasks")
     ap.add_argument("--settings-json", type=Path, help="run settings shown on the page "
                     "(default $DATA/monitor/$RUN/settings.json)")
+    ap.add_argument("--tab", action="append", default=[], metavar="NAME=URL",
+                    help="another tracker as a tab, e.g. a GPU node's through a tunnel (repeatable)")
+    ap.add_argument("--ssh", metavar="USER@HOST", help="sample the dispatcher and engines on this host over ssh")
+    ap.add_argument("--engine-events", help="with --ssh: Miles' inference_controller.jsonl on the host (engine URLs)")
+    ap.add_argument("--sample-sec", type=float, default=SAMPLE_SEC, help="seconds between live samples")
+    ap.add_argument("--step-planned", type=int, default=PLANNED, help="trials per GRPO step (?step=K views)")
     args = ap.parse_args(argv)
     if not args.run:
         ap.error("set --run or RUN")
-    live = Live([int(p) for p in args.engine_ports.split(",") if p.strip()], args.dispatcher,
-                args.data / "monitor" / args.run / "serving.jsonl")
+    log = args.data / "monitor" / args.run / "serving.jsonl"
+    if args.ssh:
+        live = RemoteLive(args.ssh, args.engine_events or f"/data/ckpt/{args.run}/events/inference_controller.jsonl",
+                          args.dispatcher, log)
+    else:
+        live = Live([int(p) for p in args.engine_ports.split(",") if p.strip()], args.dispatcher, log)
+    live.interval = args.sample_sec
     threading.Thread(target=live.loop, daemon=True).start()
-    tracker = Tracker(args.run, args.data, live, args.planned, args.reference, args.settings_json)
+    tracker = Tracker(args.run, args.data, live, args.planned, args.reference, args.settings_json, args.step_planned)
     print(f"phase 1 tracker for {args.run}: http://127.0.0.1:{args.port}", flush=True)
-    ThreadingHTTPServer(("127.0.0.1", args.port), make_handler(tracker)).serve_forever()
+    remote = RemoteTabs(parse_tabs(args.tab))
+    ThreadingHTTPServer(("127.0.0.1", args.port), make_handler(tracker, remote)).serve_forever()
 
 
 if __name__ == "__main__":

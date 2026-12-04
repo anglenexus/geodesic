@@ -47,7 +47,7 @@ def make_data(tmp_path, run="p1"):
     done = root / f"{A}__20261112-170000__abc"
     (done / "agent").mkdir(parents=True)
     (done / "result.json").write_text(json.dumps({
-        "task_name": f"terminal-bench/{A}", "finished_at": iso(T0 + 600), "exception_info": None,
+        "task_name": f"terminal-bench/{A}", "started_at": iso(T0), "finished_at": iso(T0 + 600), "exception_info": None,
         "verifier_result": {"rewards": {"reward": 1.0}},
         "agent_execution": {"started_at": iso(T0 + 60), "finished_at": iso(T0 + 540)}}))
     note = p1.INTERRUPT
@@ -131,6 +131,7 @@ def test_trial_folder_parses_str_reprs_and_counts_interrupts(tmp_path):
     root = make_data(tmp_path)
     f = p1.trial_folder(root / f"{A}__20261112-170000__abc")
     assert f["task"] == A and f["finished"] and f["reward"] == 1.0 and f["agent_min"] == pytest.approx(8)
+    assert f["trial_min"] == pytest.approx(10)       # the whole trial: setup, agent, verifier
     assert f["calls"] == 3 and f["completion_tokens"] == 800 and f["prompt_tokens"] == 3000
     assert f["call_tokens"] == [300, 500] and f["commands"] == 3
     assert f["interrupts"] == 3                       # one in the str-repr observation, two in the dict one
@@ -166,9 +167,11 @@ def test_per_task_rows_in_reference_order(tmp_path):
     assert (a["done"], a["scored"], a["passed"], a["timeouts"]) == (3, 3, 2, 1)
     assert a["results"] == ["pass", "timeout", "pass"]
     assert (a["trials_parsed"], a["calls_median"], a["interrupts"], a["stopped_64"]) == (1, 3, 3, 0)
+    assert a["rollout_min_mean"] == pytest.approx(10) and a["rollout_n"] == 1
     assert a["tmax"] == REFERENCE[A]["tmax"] and a["limit_min"] == REFERENCE[A]["limit_min"]
     assert (b["done"], b["scored"], b["infra"], b["passed"], b["pass_rate"]) == (2, 1, 1, 0, 0.0)
     assert b["trials_parsed"] == 0 and b["calls_median"] is None     # its folder is still running
+    assert b["rollout_min_mean"] is None and b["rollout_n"] == 0
     assert tasks[5]["done"] == 0 and tasks[5]["pass_rate"] is None
 
 
@@ -267,8 +270,9 @@ def test_server_serves_page_and_status_with_nothing_live(tmp_path):
         assert r.status == 200
         s = json.loads(r.read())
         assert set(s) == {"run", "generated", "planned", "sources", "progress", "outcomes", "overall", "tasks",
-                          "behaviour", "serving", "reference", "settings"}
+                          "behaviour", "serving", "reference", "settings", "attempts", "step"}
         assert s["settings"] == {"thinking": True, "max_model_calls": 64}
+        assert s["attempts"]["attempts"] is None and s["overall"]["tmax"]["label"] == "Tmax released eval, TB 2.0, our 20 tasks"
         assert s["behaviour"]["by_outcome"]["passed"] == {"n": 1, "calls": 3, "commands": 3, "agent_min": 8,
                                                          "output_tokens": 800}
         assert s["behaviour"]["by_outcome"]["failed"]["n"] == 0
@@ -374,3 +378,90 @@ def test_context_stops_include_engine_refusals():
     assert p1.context_stop({"exit_status": "SequenceLengthLimitExceeded"})
     assert p1.context_stop({"exit_status": "AgentError", "agent_metrics": {"exception_type": "ContextLengthExceededError"}})
     assert not p1.context_stop({"exit_status": "AgentError", "agent_metrics": {"exception_type": "RewardFileNotFoundError"}})
+
+
+# ---- full TB 2.1 reference, attempts ----
+
+TB21 = json.loads((p1.HERE / "tb21_reference.json").read_text())
+
+
+def test_tb21_reference_covers_all_tasks_and_keeps_the_20():
+    names = [t.strip() for t in (p1.HERE.parents[1] / "harbor/state/tb21_all_tasks.txt").read_text().splitlines()]
+    limits = json.loads((p1.HERE.parent / "grpo/task_limits_tb21.json").read_text())
+    assert len(names) == 89 and list(TB21["tasks"]) == names and list(limits) == names
+    assert all(TB21["tasks"][t]["limit_min"] == limits[t] for t in names)
+    old = json.loads((p1.HERE / "phase1_reference.json").read_text())
+    for t, v in old["tasks"].items():                  # same derivation: the 20 tasks' entries are unchanged
+        assert TB21["tasks"][t]["tmax"] == v["tmax"] and TB21["tasks"][t]["ours_nothink"] == v["ours_nothink"]
+        assert TB21["tasks"][t]["limit_min"] == v["limit_min"]
+    assert sum("ours_nothink" in v for v in TB21["tasks"].values()) == 20
+    assert TB21["overall"]["tmax_paper"]["pass_rate"] == 0.436
+
+
+def test_overall_headline_is_the_paper_number_with_tb21_reference():
+    o = p1.overall([row(A, 0, T0, T0 + 1, 1.0, "Submitted")], TB21["tasks"], TB21["overall"])
+    assert o["tmax"]["rate"] == 0.436 and o["tmax"]["n"] is None and o["tmax"]["label"] == "Tmax paper, TB 2.1, all tasks"
+    rec = o["tmax_records"]
+    assert rec["n"] == sum(v["tmax"]["n"] for v in TB21["tasks"].values()) and rec["tasks"] == 89
+    assert o["ours_nothink"]["rate"] == pytest.approx(117 / 480) and "20 tasks only" in o["ours_nothink"]["label"]
+    o20 = p1.overall([], REFERENCE, {})                # the 20-task reference: records are the headline, as before
+    assert o20["tmax"]["rate"] == 0.24 and o20["tmax"]["n"] == 100 and o20["ours_nothink"]["label"] == "thinking off"
+
+
+def test_attempts_and_extension(tmp_path):
+    ext = tmp_path / "extend"
+    a = p1.attempts({"attempts": 5, "extend_attempts": 8}, ext, 445)
+    assert a == {"attempts": 5, "extend_attempts": 8, "extend_possible": True, "extend_requested": False, "planned": 445}
+    ext.touch()
+    a = p1.attempts({"attempts": 5, "extend_attempts": 8}, ext, 445)
+    assert a["extend_requested"] and a["planned"] == 712
+    assert p1.attempts({"attempts": 8, "extend_attempts": 8}, ext, 160)["extend_possible"] is False
+    assert p1.attempts(None, ext, 160) == {"attempts": None, "extend_attempts": None, "extend_possible": False,
+                                           "extend_requested": False, "planned": 160}
+
+
+def test_server_with_tb21_reference_and_extension(tmp_path):
+    root = make_data(tmp_path, run="full")
+    (tmp_path / "monitor" / "full").mkdir(parents=True)
+    (tmp_path / "monitor" / "full" / "settings.json").write_text(json.dumps({"tasks": 89, "attempts": 5,
+                                                                            "extend_attempts": 8}))
+    live = p1.Live([], f"http://127.0.0.1:{free_port()}")
+    tracker = p1.Tracker("full", tmp_path, live, 445, p1.HERE / "tb21_reference.json")
+    s = tracker.snapshot()
+    assert len(s["tasks"]) == 89 and s["planned"] == 445 and not s["attempts"]["extend_requested"]
+    assert s["sources"]["reference"] == "tb21_reference.json" and s["reference"]["tmax_paper"]["pass_rate"] == 0.436
+    (root / "extend").touch()
+    s = tracker.snapshot()
+    assert s["planned"] == 712 and s["progress"]["planned"] == 712
+    text = p1.summary_text(s)
+    assert "vs Tmax paper, TB 2.1, all tasks 43.6% ± 1.9 (released records" in text
+    assert "extension to 8 attempts requested" in text
+
+
+def test_thinking_recorded_and_parse_errors_are_counted():
+    """Every call should carry its thinking (reasoning parser on); raw replies are parse errors, and one with
+    </think> in it means the thinking came back inside the reply (GRPO before 2026-11-19)."""
+    steps = [{"source": "agent", "reasoning_content": "plan", "tool_calls": []},
+             {"source": "agent", "reasoning_content": "", "tool_calls": None, "message": "x\n</think>\n\n{"},
+             {"source": "agent", "reasoning_content": "more", "tool_calls": None, "message": "not json"},
+             {"source": "user", "message": "task"}]
+    st = p1.trajectory_stats(steps)
+    assert (st["thinking_calls"], st["parse_errors"], st["inline_think"]) == (2, 2, 1)
+    f = {"finished": True, "calls": 3, "reward": 1.0, "truncated": 0, "agent_min": 1.0, "commands": 0,
+         "interrupts": 0, "completion_tokens": 0, "call_tokens": [], "task": "t", **st}
+    b = p1.behaviour([f])
+    assert (b["thinking_recorded"], b["parse_error_rate"], b["inline_think_errors"]) == (2 / 3, 2 / 3, 1)
+
+
+def test_trials_of_a_discarded_window_are_not_counted(tmp_path):
+    """A step thrown away and rerun (gen 2, step 6): grpo_runs.py writes its window into steps.json, and none of its
+    trials count, in the whole-run view or in any step."""
+    make_data(tmp_path, run="p1")
+    tracker = p1.Tracker("p1", tmp_path, p1.Live([free_port()], f"http://127.0.0.1:{free_port()}"))
+    assert tracker.snapshot()["progress"]["done"] == 5
+    (tmp_path / "monitor" / "p1").mkdir(parents=True)
+    (tmp_path / "monitor" / "p1" / "steps.json").write_text(json.dumps({"ends": [], "discard": [[T0 - 1, T0 + 1]]}))
+    assert tracker.snapshot()["progress"]["done"] == 0
+    assert tracker.snapshot(step=1)["progress"]["done"] == 0
+    (tmp_path / "monitor" / "p1" / "steps.json").write_text(json.dumps({"ends": [], "discard": [[T0 + 5, T0 + 9]]}))
+    assert tracker.snapshot()["progress"]["done"] == 5

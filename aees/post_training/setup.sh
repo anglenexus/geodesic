@@ -44,6 +44,10 @@ sudo apt-get install -y ca-certificates curl git git-lfs gnupg jq python3 rsync 
 if ! command -v uv >/dev/null; then
   curl -LsSf https://astral.sh/uv/install.sh | sh
 fi
+# S3 checkpoints and backups (ckpt_sync.py, finish.sh) and the Q-function adapter (step 10) need the AWS CLI.
+command -v aws >/dev/null || sudo snap install aws-cli --classic
+# The agent server refuses to start without a Docker Hub entry; trials never pull (images are pre-pulled in step 8).
+mkdir -p ~/.docker; [ -f ~/.docker/config.json ] || echo '{"auths": {"https://index.docker.io/v1/": {}}}' > ~/.docker/config.json
 fi
 
 if want 3; then
@@ -99,6 +103,7 @@ git -C "$DATA/src/harbor" checkout -- agent_server src 2>/dev/null || true   # d
 git -C "$DATA/src/harbor" checkout --detach "$HARBOR_COMMIT"   # the branch can move; the commit can't
 git -C "$DATA/src/harbor" apply "$HERE/grpo/harbor_parser.patch"   # JSON parser via env var; exception type in replies
 git -C "$DATA/src/harbor" apply "$HERE/grpo/command_timeout.patch"   # Terminus-2 per-command limit (off unless set)
+git -C "$DATA/src/harbor" apply "$HERE/grpo/agent_time_cap.patch"   # agent-time cap for training rollouts (off unless set)
 (cd "$DATA/src/harbor" && uv sync)       # pip can't resolve the branch's uv-workspace dependency
 fi
 
@@ -110,9 +115,12 @@ if [ ! -d "$DATA/src/miles/.git" ]; then
 fi
 git -C "$DATA/src/miles" fetch origin
 git -C "$DATA/src/miles" checkout -- . 2>/dev/null || true             # drop an earlier patch
+git -C "$DATA/src/miles" clean -fdq miles tests 2>/dev/null || true    # and the files it added (aux_q.py, ...)
 git -C "$DATA/src/miles" checkout --detach "$MILES_COMMIT"
 git -C "$DATA/src/miles" apply "$HERE/grpo/aux_reward.patch"   # --opd-baseline exact (auxiliary reward); default unchanged
 git -C "$DATA/src/miles" apply "$HERE/grpo/resubmit_group.patch"   # --resubmit-dropped-groups: rerun the same prompt
+git -C "$DATA/src/miles" apply "$HERE/grpo/logits_chunk.patch"   # --logits-chunk-size: logits per chunk (off unless set)
+git -C "$DATA/src/miles" apply "$HERE/grpo/rollout_truncation.patch"   # --rollout-truncation-without-replay (off unless set)
 (cd "$HERE" && uv sync --python 3.12)    # our host-side scripts (export, split, tests)
 fi
 
@@ -152,11 +160,13 @@ done
 fi
 
 if want 10; then
-echo "== 10 auxiliary reward: the Q-function's PEFT adapter (the teacher, swapped into the policy's LoRA)"
-Q_ADAPTER=${Q_ADAPTER:-s3://aees-grpo-backups-611728564241/qfunc/qfunc_1030_1950/final/adapter}
-aws s3 sync "$Q_ADAPTER/" "$DATA/models/qfunc_adapter_peft/" --only-show-errors
+echo "== 10 the Q-function's PEFT adapter: aux-reward teacher (AUX=1) or the policy's start (INIT_ADAPTER)"
+# Thinking-on Q-function (reward PLAN §13.7); the thinking-off one was qfunc/qfunc_1030_1950 (Q_TEACHER=qfunc_adapter).
+Q_ADAPTER=${Q_ADAPTER:-s3://aees-grpo-backups-611728564241/qfunc/qfunc_h1115/final/adapter}
+Q_NAME=${Q_TEACHER:-qfunc_h1115}
+aws s3 sync "$Q_ADAPTER/" "$DATA/models/${Q_NAME}_peft/" --only-show-errors
 sudo docker run --rm -v "$DATA/models:/root/models" -v "$HERE:/root/post_training" "$MILES_IMAGE" \
-  python3 /root/post_training/grpo/q_adapter.py /root/models/qfunc_adapter_peft "/root/models/${Q_TEACHER:-qfunc_adapter}"   # Miles' key layout
+  python3 /root/post_training/grpo/q_adapter.py "/root/models/${Q_NAME}_peft" "/root/models/$Q_NAME"   # Miles' key layout
 fi
 
 cat <<NEXT

@@ -8,13 +8,18 @@
 #   RUN=grpo_10h bash scripts/links.sh start | stop | status
 #   MINUTES=<json> DISPATCH_ARGS=--fixed-order: phase 1 starts trials by task time limit (align_tmax_plan.md)
 # Needs ~/aees_boxes and ~/.ssh/aees_{tunnel,sync} (laptop: scripts/ec2_sandboxes.sh allow <h200-ip>).
+# LOCAL_SANDBOXES=1: the task containers and the agent server run on this GPU node (127.0.0.1:$LOCAL_AGENT_PORT,
+# scripts/ec2_box.sh serve): no boxes, no tunnels, no sync (trials are written straight to $DATA/trials/$RUN).
 set -euo pipefail
 HERE=$(cd "$(dirname "$0")/.." && pwd)                   # aees/post_training
 DATA=${DATA:-/data}
 RUN=${RUN:?set RUN, e.g. RUN=grpo_10h}
 SLOTS=${SLOTS:-32}
 BOXES_FILE=${BOXES_FILE:-$HOME/aees_boxes}
-read -ra BOXES < "$BOXES_FILE"
+LOCAL_SANDBOXES=${LOCAL_SANDBOXES:-0}
+LOCAL_AGENT_PORT=${LOCAL_AGENT_PORT:-11001}
+BOXES=()
+[ "$LOCAL_SANDBOXES" = 1 ] || [ "${1:-}" != start ] || read -ra BOXES < "$BOXES_FILE"
 SSHO="-o StrictHostKeyChecking=accept-new -o ServerAliveInterval=15 -o ServerAliveCountMax=3 -o BatchMode=yes"
 
 tunnel_cmd() {        # tunnel_cmd <i> <ip>: a loop that keeps one box's forwards up
@@ -40,14 +45,24 @@ start)
   echo "$RUN" > ~/aees_run                              # where the laptop's probe appends its rows
   tmux kill-session -t links 2>/dev/null || true
   backends=""
-  for i in "${!BOXES[@]}"; do
-    n=$((i + 1)); backends+="127.0.0.1:1100$n,"
-    if [ "$n" = 1 ]; then tmux new -d -s links -n tunnel1 "$(tunnel_cmd 1 "${BOXES[$i]}")"
-    else tmux new-window -t links -n "tunnel$n" "$(tunnel_cmd "$n" "${BOXES[$i]}")"; fi
-  done
-  tmux new-window -t links -n sync "$(sync_cmd) 2>&1 | grep -v '^$' >> $DATA/monitor/$RUN/sync.log"
+  if [ "$LOCAL_SANDBOXES" = 1 ]; then
+    backends="127.0.0.1:$LOCAL_AGENT_PORT,"
+    tmux new -d -s links -n local "echo 'sandboxes on this node: agent server 127.0.0.1:$LOCAL_AGENT_PORT'; sleep infinity"
+  else
+    for i in "${!BOXES[@]}"; do
+      n=$((i + 1)); backends+="127.0.0.1:1100$n,"
+      if [ "$n" = 1 ]; then tmux new -d -s links -n tunnel1 "$(tunnel_cmd 1 "${BOXES[$i]}")"
+      else tmux new-window -t links -n "tunnel$n" "$(tunnel_cmd "$n" "${BOXES[$i]}")"; fi
+    done
+    tmux new-window -t links -n sync "$(sync_cmd) 2>&1 | grep -v '^$' >> $DATA/monitor/$RUN/sync.log"
+  fi
+  # Priorities come from the previous step's rollout (dispatch.py --history). The run's file sits next to its
+  # checkpoints, so a restart after a preemption keeps them; a new run starts from the latest rollout (HISTORY_SEED).
+  HISTORY=${HISTORY:-$DATA/ckpt/$RUN/dispatch_history.json}
+  mkdir -p "$(dirname "$HISTORY")"
+  [ -f "$HISTORY" ] || cp "${HISTORY_SEED:-$HERE/grpo/task_history_split1114.json}" "$HISTORY"
   tmux new-window -t links -n dispatch "python3 $HERE/grpo/dispatch.py --backends ${backends%,} --slots $SLOTS \
-    --minutes ${MINUTES:-$HERE/grpo/task_minutes.json} ${DISPATCH_ARGS:-} --log $DATA/trials/$RUN/dispatch.jsonl 2>&1 | tee -a $DATA/monitor/$RUN/dispatch.log"
+    --minutes ${MINUTES:-$HERE/grpo/task_minutes.json} ${DISPATCH_ARGS:-} --history $HISTORY --log $DATA/trials/$RUN/dispatch.jsonl 2>&1 | tee -a $DATA/monitor/$RUN/dispatch.log"
   for _ in $(seq 30); do curl -sf 127.0.0.1:11000/health >/dev/null 2>&1 && break; sleep 1; done
   bash "$0" status ;;
 status)
