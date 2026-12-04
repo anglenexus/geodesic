@@ -319,7 +319,7 @@ each run index of a scenario (task / model / agent / tool mode / settings) is us
 
 Task lists in both web tools: **blue** = the 20 training tasks (`state/tb21_selected_tasks.txt`), **orange** = the post-training test set (`state/tb21_test20_tasks.txt`), **green** = the validation set (`state/tb21_val8_tasks.txt`); see `../post_training/PLAN.md` §2a.
 
-Example plans: `ec2/schedule_ec2_10k.json` (EC2, 10,000 trajectories), `ec2/schedule_ec2_192cpu.json`. For EC2 setup, see [ec2/EC2.md](ec2/EC2.md).
+Example plans: `ec2/schedule_ec2_10k.json` (EC2, 10,000 trajectories), `ec2/schedule_ec2_192cpu.json`; set `model` in your copy. For EC2 setup, see [ec2/EC2.md](ec2/EC2.md).
 EC2 lessons (2026-10): keep simultaneous trial starts per instance at ≤ ~50 (an m7i.48xlarge at `-n 150` lost 41% of its first wave to 120 s tool-install timeouts; `-n 48` on an m7i.8xlarge was clean). An AWS Budgets spend limit on the account stops running instances when AWS spend crosses it; check its headroom before long runs.
 Tests: `uv run --with pytest pytest -q tests/unit`.
 
@@ -330,7 +330,5 @@ Tests: `uv run --with pytest pytest -q tests/unit`.
 | oracle, `psf__requests-1142` | ~6 min (first image pull) | ~1 s | ~30 s | 1.0 | n/a |
 | oracle, `psf__requests-2317` | cached | ~1 s | ~10 min | 1.0 | n/a |
 | terminus-2 + Qwen3-4B-Instruct (SGLang), `psf__requests-1142` | cached | 5.5 min, 8 turns | ~15 s | 0.0 | 36.5k / 31.2k / 4.2k |
-| terminus-2 + example-model, `psf__requests-1142` | cached | 1.8 min, 16 turns | ~15 s | 0.0 ($0.017) | 183k / 164k / 7.7k |
-| terminus-2 + example-model, `psf__requests-2317` | cached | 1.6 min, 11 turns | ~11 min | 1.0 ($0.011) | 115k / 97k / 3.9k |
 
 How token use scales: `terminus-2` resends the full history on every turn, so total input grows roughly with the square of the number of turns. A 40-turn trajectory costs roughly 1M input tokens before caching. Prefix caching, which OpenAI applies automatically and SGLang provides through its radix cache, typically covers 85–90% of input.

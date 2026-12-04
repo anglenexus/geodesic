@@ -1,5 +1,5 @@
 {
- "_doc": "Pre-GRPO costs for the pipeline comparison on compare.html (SFT + vanilla GRPO vs Q-function + aux GRPO). The Q-function run is the SFT run: next-token cross-entropy on the pilot model's passing trajectories, LoRA r=64 on the same modules as the GRPO policy (aees/reward/PLAN.md R2-R10). Sources per field.",
+ "_doc": "Pre-GRPO costs for the pipeline comparison on compare.html (SFT + vanilla GRPO vs Q-function + aux GRPO). The Q-function run is the SFT run: next-token cross-entropy on passing trajectories, LoRA r=64 on the same modules as the GRPO policy (aees/reward/PLAN.md R2-R10). Sources per field.",
  "sft_epochs": 2,
  "_sft_epochs_src": "post_training/configs/sft.sh --num-epoch 2 and reward PLAN.md R10; qfunc_1030_1950 ran 1 (budget), so SFT cost = 2 \u00d7 its measured epoch",
  "sft": {

@@ -128,6 +128,6 @@ def test_status_lists_several_mac_plans_and_sums_their_costs(tmp_path):
 
 
 def test_model_label_separates_an_explicit_reasoning_effort():
-    assert browse.model_label("openai/example-model", {"reasoning_effort": "medium"}) == "openai/example-model · reasoning medium"
-    assert browse.model_label("openai/example-model", {"store_all_messages": True}) == "openai/example-model"
+    assert browse.model_label("qwen/qwen3.6-27b", {"reasoning_effort": "medium"}) == "qwen/qwen3.6-27b · reasoning medium"
+    assert browse.model_label("qwen/qwen3.6-27b", {"store_all_messages": True}) == "qwen/qwen3.6-27b"
     assert browse.model_label(None, {"reasoning_effort": "medium"}) is None

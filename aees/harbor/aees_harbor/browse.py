@@ -168,7 +168,7 @@ def job_dir(jobs_root: Path, name: str) -> Path:
 
 def model_label(model: str | None, agent_kwargs: dict | None) -> str | None:
     """The model as the web tools show and filter it: the model name, plus the reasoning effort when a run set one,
-    e.g. 'openai/example-model · reasoning medium', so runs with an explicit setting form their own partition."""
+    e.g. 'qwen/qwen3.6-27b · reasoning medium', so runs with an explicit setting form their own partition."""
     effort = (agent_kwargs or {}).get("reasoning_effort")
     return f"{model} · reasoning {effort}" if model and effort else model
 

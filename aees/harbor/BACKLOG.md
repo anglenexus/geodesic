@@ -12,7 +12,7 @@ dashboard (`../post_training/monitor`, port 8770): click a step, eval or baselin
 - **Every trial** links to its trajectory in the trajectory browser (port 8765), via the ledger (tagged with run + step).
 - [ ] Reuse `aees_harbor.status.job_status` (and the job card in `browser/status.html`) on a rollout step's trial dirs,
   so the post-training tracker can link to `/rollout/<run>/<step>` with the same view.
-- [ ] Record reasoning tokens and the `reasoning_effort` setting per trial (the the pilot model runs sent none, so the
+- [ ] Record reasoning tokens and the `reasoning_effort` setting per trial (earlier runs sent none, so the
   model's default applied; see the decisions log below).
 
 ## Next
@@ -23,7 +23,7 @@ dashboard (`../post_training/monitor`, port 8770): click a step, eval or baselin
 
 ## After the first batches
 - [ ] Classification rules from the observed catalog (structured signals first: HTTP status, exception class, test-report contents). PLAN §5a.
-- [ ] [todo] LLM-judge fallback (an LLM) with an "uncategorized → human review" bucket.
+- [ ] [todo] LLM-judge fallback with an "uncategorized → human review" bucket.
 - [ ] `atif_check.py`: trajectory completeness checks (PLAN §6.2).
 - [x] Scheduler (`aees_harbor/schedule.py`, 2026-10-13): back-to-back batches, API/disk/Docker preflight, STOP file, deadline, aggregate-cost kill switch (tested), auto-ingest.
 - [x] Run-status page (`aees_harbor/status.py`, port 8766).
@@ -44,6 +44,6 @@ dashboard (`../post_training/monitor`, port 8770): click a step, eval or baselin
 - [ ] Investigate `RuntimeError: Command timed out after 120 seconds` (harness command timeout, 4.5% of trials at 20-way on the Mac; likely CPU contention).
 
 ## Decisions log
-- 2026-11-12: **the pilot model runs used the model's default reasoning.** terminus-2 sends `reasoning_effort` only if set, and our plans never set it. Billed completion tokens per step are ~1.5x the visible reply (median; >2x on 28% of steps), consistent with hidden reasoning on many steps; the API returns no reasoning text, so trajectories have none. Future runs set `reasoning_effort` explicitly in `agent_kwargs` (which makes them separate scenarios in the ledger).
+- 2026-11-12: **Runs that do not set `reasoning_effort` use the model's default.** terminus-2 sends `reasoning_effort` only if set, and our plans never set it. Future runs set `reasoning_effort` explicitly in `agent_kwargs` (which makes them separate scenarios in the ledger).
 - 2026-10-12: no automatic failure classifier until real error data is collected (PLAN §5a).
 - 2026-10-13: keep crack-7z-hash (2.1 gave it more resources; the pilot measures its real pass rate).
