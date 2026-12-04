@@ -420,7 +420,7 @@ function renderPipeline(V, A, P) {
     b.onclick = () => { pipeMetric = b.dataset.v; renderPipeline(V, A, P); }; });
   const q = document.getElementById("pipeq"); q.checked = pipeQ; q.onchange = () => { pipeQ = q.checked; renderPipeline(V, A, P); };
   const f1 = x => x.toFixed(1), steps = n => n > 0 ? `${Math.ceil(n)} steps` : "never cheaper";
-  document.getElementById("pipeintro").innerHTML = `Both paths run the same vanilla GRPO loop. The SFT path first trains a warm-start adapter once, on the pilot model's ${S.trained_trajectories.toLocaleString()} passing trajectories
+  document.getElementById("pipeintro").innerHTML = `Both paths run the same vanilla GRPO loop. The SFT path first trains a warm-start adapter once, on ${S.trained_trajectories.toLocaleString()} passing trajectories
     for ${EP} epochs (the default: <code>configs/sft.sh --num-epoch 2</code>, reward PLAN R10). The aux path skips SFT but runs one β calibration pass, then a forward pass of the Q-function on every GRPO step.
     An epoch is costed as measured in <code>${S.run}</code>, the Q-function run: the same data, loss and LoRA on 8 × H100, ${f1(epochH)} h per epoch. Past the break-even step, the auxiliary reward costs more than the SFT warm start.
     The Q-function is taken as already trained; tick the box to charge the aux path for training it too.`;

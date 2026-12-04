@@ -104,7 +104,7 @@ def test_peak_tokens():
 
 
 def test_passing_trials_filters_model_task_reward(tmp_path):
-    rows = [("mailman", MODEL, "/a", 1.0), ("mailman", MODEL, "/b", 0.0), ("mailman", "openai/example-model", "/c", 1.0),
+    rows = [("mailman", MODEL, "/a", 1.0), ("mailman", MODEL, "/b", 0.0), ("mailman", "other/example-model", "/c", 1.0),
             ("fix-git", MODEL, "/d", 1.0), ("dna-insert", MODEL, "/e", 1.0)]
     make_ledger(tmp_path / "l.sqlite", rows)
     got = ex.passing_trials(tmp_path / "l.sqlite", MODEL, {"mailman", "dna-insert"})
