@@ -257,8 +257,6 @@ context and limits all changed along with serving speed.
   - `monitor/dashboard/tb21full_1112_1454b_status.json`, the source of most numbers here;
   - `rollout.log`, `serving.jsonl`, `probe.json`, `settings.json`, and the SGLang logs;
   - `trials/tb21full_1112_1454b.tar.gz` with all 440 trajectories.
-- **Local copy:** `/private/tmp/claude-501/-Users-willzou-code-geodesic-aees/8430722e-5980-451e-a34e-6e03604acebf/scratchpad/tb21full/`
-  (session scratchpad; it may be cleaned up).
 - **Dashboard:** `DATA=<extracted> RUN=tb21full_1112_1454b python3 monitor/phase1.py --port 8771 --reference monitor/tb21_reference.json`.
 - **Phase 1 backup:** `s3://aees-grpo-backups-611728564241/phase1_1112_0027b/`.
 - **Slow-serving references:**
