@@ -1,8 +1,8 @@
 {
-  "name": "EC2 collection: 10,000 trajectories (TB 2.1, terminus-2 + example-model, 20 tasks x 500)",
+  "name": "EC2 collection: 10,000 trajectories (TB 2.1, terminus-2, 20 tasks x 500)",
   "dataset": "terminal-bench/terminal-bench-2-1",
   "agent": "terminus-2",
-  "model": "openai/example-model",
+  "model": "SET_ME: <provider>/<model>",
   "task_prefix": "terminal-bench/",
   "tasks_file": "state/tb21_selected_tasks.txt",
   "env_file": "~/.config/harbor/.env",

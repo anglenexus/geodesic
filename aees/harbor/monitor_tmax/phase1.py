@@ -1,4 +1,4 @@
-"""COPY of post_training/monitor/phase1.py for API runs (plain `harbor run` jobs, e.g. the pilot model), fed by
+"""COPY of post_training/monitor/phase1.py for plain `harbor run` jobs (no Miles dispatcher), fed by
 harbor/scripts/tmax_view.py. Changes from the original: no SGLang engines and no dispatcher by default
 (--engine-ports "" --dispatcher ""; nothing is polled when empty), references read from post_training/monitor,
 trajectory_stats also reads commands from JSON-parser replies (no tool_calls), the page (monitor_tmax/phase1.html) hides the serving panel and tiles when no engine is configured and shows

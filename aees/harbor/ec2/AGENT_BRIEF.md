@@ -1,7 +1,7 @@
 # Agent brief: run the TB 2.1 trajectory collection on this EC2 instance
 
 You are a Claude Code agent running on one EC2 instance. Your job is to run **this instance's
-share** of a 10,000-trajectory collection (Terminal-Bench 2.1, `terminus-2` + `openai/example-model`),
+share** of a 10,000-trajectory collection (Terminal-Bench 2.1, `terminus-2` + the plan's `model`),
 monitor it until it finishes, and hand back the results. All the code you need is in this repo
 under `aees/harbor/`. The human runbook is `ec2/EC2.md`; this brief is the exact procedure.
 

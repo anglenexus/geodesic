@@ -1,7 +1,7 @@
 """Clean terminus-2 JSON replies for training data, without changing what the agent did.
 
-the pilot model (high reasoning, reasoning sent back; run h1115) often ends a reply with stray text after the JSON object,
-mostly non-ASCII fragments ('}ుత్వ', '}搞 тру?'): 14.4% of batch-1 steps, against 0.7% at medium reasoning. A few
+In run h1115 a reply often ends with stray text after the JSON object,
+mostly non-ASCII fragments ('}ుత్వ', '}搞 тру?'): 14.4% of batch-1 steps, against 0.7% in the run before it. A few
 replies also start with prose or hold a second JSON object. The agent never saw that text as an action: terminus-2's
 parser (harbor-miles terminus_json_plain_parser._extract_json_content) takes the FIRST complete top-level {...},
 with string- and escape-aware brace counting, and ignores everything before and after it.

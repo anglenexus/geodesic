@@ -1,6 +1,6 @@
 # PLAN: GRPO Post-Training of Qwen3.6-27B with LoRA on one H200 (Miles + Harbor)
 
-Companion docs: [../harbor/README.md](../harbor/README.md) (running Harbor), [../harbor/PLAN.md](../harbor/PLAN.md) (trajectory collection).
+Companion docs: [../harbor/README.md](../harbor/README.md) (running Harbor).
 
 ## Status (2026-10-23)
 
@@ -31,9 +31,9 @@ Companion docs: [../harbor/README.md](../harbor/README.md) (running Harbor), [..
 | D9 | Token handling | **TITO** through Miles' session server: the trainer uses the token IDs SGLang sampled, never re-tokenized text |
 | D10 | Context limit and summarization | **terminus-2 summarization off**, in training and evaluation. A trajectory that reaches the context limit ends **without running the verifier**, with reward 0 (corrected 2026-10-23, §2b). **Training (SFT and RL): 48k.** **Evaluation (validation and test, base and every adapter): 64k.** Decided 2026-10-22. In training, the 48k limit is Miles' `--max-seq-len` and terminus-2's `model_info.max_input_tokens`; SGLang's context is 48k + one turn's output (56k), as in Miles' example, so the turn that crosses 48k can finish (§2b). Why, and when to change it: §2b. Memory at 48k is tight: ~135 GB of 141 in the training phase (§1, corrected 2026-10-23); fallback 40k or 32k |
 | D11 | Rollout precision | **bf16**, the same as training. FP8 rollout is off (avoids train/rollout logprob mismatch; Miles validates FP8+LoRA only for specific models) |
-| D12 | Train / test split | **Train on the 20 selected TB 2.1 tasks** (`../harbor/state/tb21_selected_tasks.txt`). **Test on 20 other TB 2.1 tasks; validate on 8 more** (§2a; lists in `../harbor/state/tb21_test20_tasks.txt` and `tb21_val8_tasks.txt`). Chosen 2026-10-22 from 39 candidates after a the pilot model run on them. The three sets are disjoint. Fixed before training and never changed after looking at test results. This measures transfer from TB tasks to other TB tasks: no official TB 2.1 score can be reported for a trained adapter (R7) |
+| D12 | Train / test split | **Train on the 20 selected TB 2.1 tasks** (`../harbor/state/tb21_selected_tasks.txt`). **Test on 20 other TB 2.1 tasks; validate on 8 more** (§2a; lists in `../harbor/state/tb21_test20_tasks.txt` and `tb21_val8_tasks.txt`). Chosen 2026-10-22 from 39 candidates after a pilot run on them. The three sets are disjoint. Fixed before training and never changed after looking at test results. This measures transfer from TB tasks to other TB tasks: no official TB 2.1 score can be reported for a trained adapter (R7) |
 | D13 | Thinking mode | **Off** (`chat_template_kwargs.enable_thinking=false`) for the baseline and the first training runs. Decided 2026-10-22. Goal: get one run working end to end first. Turning it on later goes up a ladder of levels with metric gates (§3c) |
-| D15 | SFT warm start | **Optional, off by default.** Used only if Phase 0 shows too few training tasks with signal (R4): LoRA SFT on **Qwen's** passing trajectories before GRPO (Qwen3.6-27B's Phase 0 passes; changed from the pilot 2026-10-23), with the SFT hyperparameter set in §3d. Decided 2026-10-22 |
+| D15 | SFT warm start | **Optional, off by default.** Used only if Phase 0 shows too few training tasks with signal (R4): LoRA SFT on **Qwen's** passing trajectories before GRPO (Qwen3.6-27B's Phase 0 passes), with the SFT hyperparameter set in §3d. Decided 2026-10-22 |
 | D14 | Sandboxes | Local Docker on the GPU box (**16 CPUs, 200 GB RAM**). Start at **16 concurrent trials**; Phase 0 tests 24. The 20 tasks each reserve 1 CPU (overfull-hbox: 2), and the trainer, SGLang and Ray need ~4 cores, which leaves ~12. Containers are idle while the model generates, so some oversubscription is fine. But timeouts are wall-clock, so CPU contention turns into false failures, especially on CPU-heavy tasks (crack-7z-hash, password-recovery, write-compressor). Raise concurrency only if the timeout rate doesn't rise. Also cap by total task memory (§1), and stagger starts |
 
 ---
@@ -53,7 +53,7 @@ Colocated mode alternates two phases on the same GPU. The idle side is moved off
 | | | | Logits for the whole pass (32k × 248,320 × 2 B, bf16; `--log-probs-backend fused` adds no fp32 copy) | 16 |
 | **Total** | **~140** | | **Total** | **~110** |
 
-- **Rollout capacity:** full-attention KV is 66 KB/token, and linear-attention state is 151 MB per sequence. A full 32k rollout takes about 2.2 GB, so about 36 at once. Most trajectories are shorter (the pilot p50: 9 turns).
+- **Rollout capacity:** full-attention KV is 66 KB/token, and linear-attention state is 151 MB per sequence. A full 32k rollout takes about 2.2 GB, so about 36 at once. Most trajectories are shorter (pilot p50: 9 turns).
 - **Logits (corrected 2026-10-23):** an earlier version of this table assumed logits computed 2,048 tokens at a time (2 GB). Miles' output layer computes them for every token in the pass at once; its chunk setting only splits the log-prob step after that (`miles/backends/training_utils/loss/hub/logit_processors.py`). So logits cost tokens × 248,320 × 2 B: 16 GB at 32k, 24 GB at 48k. `--log-probs-backend fused` (in `configs/common.sh`) streams them without the default backend's fp32 copies.
 - **At 48k (D10, training limit):** checkpointed layer inputs 32 GB, recompute ~18 GB and logits 24 GB, so the training phase is **~135 GB of 141**. Tight; Phase 2 measures it. If it runs out of memory, lower `MAX_LEN` in `configs/common.sh` to 40k or 32k. A full-length rollout takes ~3.3 GB (~24 at once), but SGLang only allocates what each rollout actually uses. At 64k the training phase would be ~160 GB, which doesn't fit.
 - **Rollout phase as configured (2026-10-23):** SGLang gets 0.85 of the GPU (`SGLANG_MEM` in `configs/grpo.sh`): 120 GB, of which ~55 GB is weights and adapter and **~65 GB is the KV pool**, not the ~80 GB in the table, which left no headroom for CUDA graphs and trainer leftovers. One trajectory at SGLang's 56k cap takes ~3.9 GB, so 16 concurrent trials all at the cap would need 63 GB. If the pool is short, SGLang queues requests (slower, not out of memory). Phase 2 measures the headroom and can raise the fraction.
@@ -110,18 +110,18 @@ What each scope means at r = 64:
 ## 2a. Task split (D12)
 
 ### Training set: 20 tasks
-The 20 tasks in `../harbor/state/tb21_selected_tasks.txt`, chosen for the pilot's 10–90% band plus cost and length limits (see `../harbor/state/tb21_task_notes.md`).
+The 20 tasks in `../harbor/state/tb21_selected_tasks.txt`, chosen for a 10–90% pass band in pilot runs plus cost and length limits (see `../harbor/state/tb21_task_notes.md`).
 
 Existing baseline: Qwen3.5-27B (AWQ, thinking on, 32k context) passes 22.4% overall (22/98), and gets nonzero reward on 11 of the 20 tasks. Phase 0 re-measures this with Qwen3.6-27B.
 
 ### Test set: 20 tasks (chosen 2026-10-22)
-List: `../harbor/state/tb21_test20_tasks.txt`. Chosen from the 39 candidates below using 10 the pilot model (terminus-2) attempts per task, run on the Mac on 2026-10-22 (jobs `tb21_test31_b1`/`_b2` in the harbor ledger; the 8 ⚠ candidates weren't run). Criteria: (1) signal: drop tasks the pilot can't do (break-filter-js-from-html 0%, train-fasttext 0%, query-optimize 10%); (2) time: drop long tasks or 60+ min timeouts (fix-ocaml-gc: 67 min median, 115 turns; build-pov-ray: 200 min; distribution-search, portfolio-optimization, llm-inference-batching-scheduler); (3) reliable grading: drop tasks with repeated harness errors (`tmux send-keys` failures, no reward): git-multibranch, reshard-c4-data, merge-diff-arc-agi-task; (4) none of the ⚠ tasks.
+List: `../harbor/state/tb21_test20_tasks.txt`. Chosen from the 39 candidates below using 10 pilot (terminus-2) attempts per task, run on the Mac on 2026-10-22 (jobs `tb21_test31_b1`/`_b2` in the harbor ledger; the 8 ⚠ candidates weren't run). Criteria: (1) signal: drop tasks the pilot can't do (break-filter-js-from-html 0%, train-fasttext 0%, query-optimize 10%); (2) time: drop long tasks or 60+ min timeouts (fix-ocaml-gc: 67 min median, 115 turns; build-pov-ray: 200 min; distribution-search, portfolio-optimization, llm-inference-batching-scheduler); (3) reliable grading: drop tasks with repeated harness errors (`tmux send-keys` failures, no reward): git-multibranch, reshard-c4-data, merge-diff-arc-agi-task; (4) none of the ⚠ tasks.
 
-the pilot's rate is only a proxy for Qwen: on the training 20, Qwen3.5-27B scored 0% on tasks the pilot passes 85–91% and 80% on tasks the pilot passes 15–42%. So pilot-easy tasks are kept. The Phase 0 baseline with Qwen3.6-27B is the real check: swap out tasks that are 0% or 100% for Qwen **before** the test set is frozen.
+The pilot rate is only a proxy for Qwen: on the training 20, Qwen3.5-27B scored 0% on tasks the pilot passes 85–91% and 80% on tasks the pilot passes 15–42%. So pilot-easy tasks are kept. The Phase 0 baseline with Qwen3.6-27B is the real check: swap out tasks that are 0% or 100% for Qwen **before** the test set is frozen.
 
-All 20 have agent timeouts ≤ 30 min. the pilot: 86.9% mean, median trial ≤ 6.1 min, $0.007/trial.
+All 20 have agent timeouts ≤ 30 min. Pilot: 86.9% mean, median trial ≤ 6.1 min.
 
-| Task | the pilot (10 attempts) | Median trial (min) | Timeout (min) |
+| Task | Pilot (10 attempts) | Median trial (min) | Timeout (min) |
 |---|---|---|---|
 | log-summary-date-ranges | 30% | 1.3 | 15 |
 | code-from-image | 50% | 4.9 | 20 |
@@ -147,7 +147,7 @@ All 20 have agent timeouts ≤ 30 min. the pilot: 86.9% mean, median trial ≤ 6
 ### Validation set: 8 tasks (chosen 2026-10-22)
 List: `../harbor/state/tb21_val8_tasks.txt`. For checkpoint selection and early stopping during training; the test set is only run for the final report. Six come from the 16 non-selected tasks the pilot was already run on (baselines exist); two are test candidates that were dropped only for their 60-min timeouts. Disjoint from training and test.
 
-| Task | the pilot (attempts) | Median trial (min) | Timeout (min) |
+| Task | Pilot (attempts) | Median trial (min) | Timeout (min) |
 |---|---|---|---|
 | kv-store-grpc | 100% (85) | 1.2 | 15 |
 | fix-code-vulnerability | 93% (85) | 1.0 | 15 |
@@ -216,7 +216,7 @@ These are TB 2.1 tasks none of our runs had touched. They're grouped by public *
 - A test or validation task that fails the oracle on the H200 box is **dropped before any baseline is run**, and the drop is recorded here (replace it from the candidates above only before the Phase 0 baseline).
 - The test set never changes after the Phase 0 baseline.
 - **Checkpoints during training:** validation set. **Final checkpoint (and base model):** test set. All 20 test tasks have timeouts ≤ 30 min, so no subset is needed.
-- **Not used:** the 14 tasks below 10% for terminus-2 (likely 0% for Qwen before and after training), the 8 ⚠ candidates and the 9 other dropped candidates above (distribution-search and portfolio-optimization moved to validation), and the 10 non-selected the pilot tasks not in validation (they stay the R4 pool).
+- **Not used:** the 14 tasks below 10% for terminus-2 (likely 0% for Qwen before and after training), the 8 ⚠ candidates and the 9 other dropped candidates above (distribution-search and portfolio-optimization moved to validation), and the 10 non-selected pilot tasks not in validation (they stay the R4 pool).
 
 ---
 
@@ -229,7 +229,7 @@ The plan assumes the policy acts through **terminus-2**, Harbor's reference agen
 - One model call per turn; no sub-agents, except during summarization.
 
 Why terminus-2:
-- **It matches the data we have.** All ledger trajectories (the pilot, Qwen) use this format, so Qwen's can serve as SFT data (D15) and the pilot's as a comparison.
+- **It matches the data we have.** All ledger trajectories use this format, so Qwen's can serve as SFT data (D15).
 - **The pipeline already runs it:** ledger, browser and baselines.
 - **One plain-text call per turn keeps TITO simple.** No tool-call parser sits between the sampled tokens and the action.
 
@@ -237,9 +237,9 @@ Why terminus-2:
 
 | Option | How actions are written | For | Against |
 |---|---|---|---|
-| **terminus-2** (chosen) | JSON in plain text; keystrokes into tmux | Same format as the the pilot data; one call per turn; Harbor's reference agent | Not Qwen's trained tool format. Parser warnings when the JSON is malformed. Keystroke timing (`duration`) is a weak point |
-| **Native tool calling** through the chat template (tools such as `bash`, `edit_file`, returned as `<tool_call>` and answered with `<tool_response>`), e.g. Miles' SWE-agent example or a small custom loop | Qwen's own trained format | Likely a higher Qwen baseline: Qwen3.6 was trained on this format | the pilot data would need converting, so SFT data no longer matches exactly. SGLang's tool-call parser sits in the loop, and a call re-serialized into history can differ from the sampled tokens (TITO must be checked) |
-| **Bash in markdown code blocks** (e.g. Harbor's `mini-swe-agent`) | Plain text, one shell command per turn | Very simple; one call per turn | Different format from the the pilot data; no interactive programs (no tmux) |
+| **terminus-2** (chosen) | JSON in plain text; keystrokes into tmux | Same format as the data we have; one call per turn; Harbor's reference agent | Not Qwen's trained tool format. Parser warnings when the JSON is malformed. Keystroke timing (`duration`) is a weak point |
+| **Native tool calling** through the chat template (tools such as `bash`, `edit_file`, returned as `<tool_call>` and answered with `<tool_response>`), e.g. Miles' SWE-agent example or a small custom loop | Qwen's own trained format | Likely a higher Qwen baseline: Qwen3.6 was trained on this format | Existing data would need converting, so SFT data no longer matches exactly. SGLang's tool-call parser sits in the loop, and a call re-serialized into history can differ from the sampled tokens (TITO must be checked) |
+| **Bash in markdown code blocks** (e.g. Harbor's `mini-swe-agent`) | Plain text, one shell command per turn | Very simple; one call per turn | Different format from the data we have; no interactive programs (no tmux) |
 | **Installed CLI agents** (Claude Code, Codex CLI, Gemini CLI, Aider, OpenHands, ... in `harbor/agents/installed/`) | Each agent's own tool format, often several model calls per turn and sub-agents | Strong products | Built for specific providers' APIs. Token IDs per call are hard to capture, which makes TITO impractical |
 
 Changing the harness later means a new baseline, and a new SFT data format if D15 is used.
@@ -264,13 +264,13 @@ Why it matters for training:
 
 | Model (run) | Trials | p50 | p90 | > 32k |
 |---|---|---|---|---|
-| the pilot model (no cap) | 2,402 | 12.0k | 35.6k | 13% |
+| Pilot runs (no cap) | 2,402 | 12.0k | 35.6k | 13% |
 | Qwen3-4B (capped by its own context) | 118 | 6.4k | 21.0k | 0% |
 | Qwen3.5-27B, thinking, summarized at ~8k | 92 | 9.1k | 11.1k | 0% |
 
-On the 20 training tasks, the pilot exceeded 32k on 16% of trials. It's concentrated in four tasks: adaptive-rejection-sampler 71%, crack-7z-hash 52%, mailman 50%, write-compressor 44%. Many of those trials *passed*: of the pilot's passing trials, 14% went over 32k. At 32k, those tasks would partly fail on length alone. Going higher:
+On the 20 training tasks, the pilot runs exceeded 32k on 16% of trials. It's concentrated in four tasks: adaptive-rejection-sampler 71%, crack-7z-hash 52%, mailman 50%, write-compressor 44%. Many of those trials *passed*: of the pilot's passing trials, 14% went over 32k. At 32k, those tasks would partly fail on length alone. Going higher:
 
-| Peak prompt over | All the pilot trials (training tasks) | Passing trials |
+| Peak prompt over | All pilot trials (training tasks) | Passing trials |
 |---|---|---|
 | 32k | 15.6% | 13.7% |
 | 48k | 3.1% | 2.6% |
@@ -279,7 +279,7 @@ On the 20 training tasks, the pilot exceeded 32k on 16% of trials. It's concentr
 Above 48k, what remains is mostly crack-7z-hash (27% over 48k, 11% over 64k) and mailman (11%, 4%).
 
 **Decision (D10): train at 48k, evaluate at 64k.**
-- **Why not 64k in training:** the training phase would be ~160 GB of 141 (an estimate; corrected 2026-10-23 for the logits, §1), so it doesn't fit. Peak memory is set by the single longest trajectory, so running out of memory would hit mid-run. The longest trajectories also set the step time. And 64k gains only ~2% of trials over 48k; for SFT, about 14 of 688 passing the pilot trajectories.
+- **Why not 64k in training:** the training phase would be ~160 GB of 141 (an estimate; corrected 2026-10-23 for the logits, §1), so it doesn't fit. Peak memory is set by the single longest trajectory, so running out of memory would hit mid-run. The longest trajectories also set the step time. And 64k gains only ~2% of trials over 48k; for SFT, about 14 of 688 passing pilot trajectories.
 - **Why 64k at evaluation is fair:** base and adapters get the same limit, and serving alone at 64k fits easily. Training at 48k only makes very long failures cost more, which doesn't hurt when evaluating with more room. Validation runs use 64k too, so checkpoints are chosen on the same setting as the final test.
 - **Summarization stays off at evaluation:** the adapter never saw summarization handoffs in training. When comparing with other TB 2.1 numbers (e.g. runs with terminus-2's default summarization), state the setting.
 - **Switch training to 64k only if both:** Phase 0 shows Qwen3.6 exceeding 48k on more than 5% of training-task trials, **and** Phase 2 measures a 64k training step with ≥ 10 GB headroom. Past Qwen runs were shorter than the pilot's, so 32k may also be enough: if fewer than 5% of Qwen3.6 trials exceed 32k in Phase 0, training can drop to 32k (cheaper).
@@ -365,7 +365,7 @@ Each assistant token t of trajectory i has a loss ℓ_{i,t} (the clipped term in
 
 ### 3c. Thinking mode: turning it on gradually (D13)
 
-Start with thinking off. Measured evidence for why (ledger, Qwen3.5-27B AWQ, thinking on, 32k, over an SSH tunnel): ~2,048 output tokens per turn (the pilot 512, Qwen3-4B without thinking 433); 63% of trials hit the agent timeout; p50/p90 output 22k/37k tokens per trajectory against a 32k cap. Part of the timeout rate came from AWQ and the tunnel, so the H200 numbers will differ.
+Start with thinking off. Measured evidence for why (ledger, Qwen3.5-27B AWQ, thinking on, 32k, over an SSH tunnel): ~2,048 output tokens per turn (Qwen3-4B without thinking 433); 63% of trials hit the agent timeout; p50/p90 output 22k/37k tokens per trajectory against a 32k cap. Part of the timeout rate came from AWQ and the tunnel, so the H200 numbers will differ.
 
 **Dials** that make thinking cheaper, roughly ordered by effect:
 
@@ -457,7 +457,7 @@ None are on. All three sit next to the GRPO loss, and each would add a weight to
 |---|---|---|---|---|
 | **Entropy bonus** | − c · mean over tokens of H(π(·\|context)) | Pushes the policy to stay random; slows collapse | `--entropy-coef`, default **0.0** (recipes 0.0) | 0 |
 | **KL to the reference model** | β · KL(π_θ ‖ π_ref), per token | Keeps the policy close to the base model. With LoRA, π_ref is the base with the adapter off | `--use-kl-loss` off, `--kl-loss-coef` **0.0**; `--kl-coef` (reward shaping) **0.0** | 0 |
-| **Auxiliary cross-entropy (SFT) loss** | λ · (− mean log π_θ(demonstration tokens)) on fixed demonstrations, e.g. the pilot passes | Keeps imitating good examples while doing RL | **No flag**: `--loss-type` picks *one* loss (`policy_loss` or `sft_loss`); mixing them needs `custom_loss` | none |
+| **Auxiliary cross-entropy (SFT) loss** | λ · (− mean log π_θ(demonstration tokens)) on fixed demonstrations, e.g. passing trajectories | Keeps imitating good examples while doing RL | **No flag**: `--loss-type` picks *one* loss (`policy_loss` or `sft_loss`); mixing them needs `custom_loss` | none |
 
 How the RL loss relates to cross-entropy: with one update per batch (ρ = 1), the GRPO gradient is −Σ_i A_i Σ_t ∇log π_θ(token_t). That's cross-entropy on the model's own samples, weighted by advantage: it pushes up passing trajectories (A > 0) and down failing ones (A < 0). So an auxiliary cross-entropy term adds *external* demonstrations to the same objective. If it's ever used, λ is a new hyperparameter with no default. The simpler order is SFT first (D15), then GRPO.
 
@@ -478,7 +478,7 @@ With 20 tasks, there's nothing to subsample. **Use all 20 every step**: 20 × 8 
 ### Phase 0: Box setup and baseline (no training)
 1. Run `setup.sh` on the H200 box: Docker, Harbor (pinned `harbor-miles-v0.20.0` commit + parser patch), the pinned Miles image and source (`configs/pins.sh`), model weights, task images, torch_dist checkpoints.
 2. Serve Qwen3.6-27B with SGLang (bf16, one GPU, 32k context). Run Harbor `terminus-2` against it, reusing `aees_harbor` (scheduler, ledger, browser).
-3. **Oracle check** on the 20 test + 8 validation tasks (§2a), natively on x86 (none are ⚠ tasks; all were solved by the pilot on the Mac). Drop failures and record them in §2a.
+3. **Oracle check** on the 20 test + 8 validation tasks (§2a), natively on x86 (none are ⚠ tasks; all were solved in the pilot on the Mac). Drop failures and record them in §2a.
 4. **Baseline, training set:** 20 tasks × 8 attempts, thinking off (D13), summarization off (§2b). Also record each trial's peak prompt tokens, which checks the 48k training limit against the rule in §2b (D10). Record pass rate, turns, tokens, parser warnings, and timeouts per task. Tasks where every attempt fails, or every attempt passes, give no gradient (every advantage is 0). Keep them in the training set but report how many of the 20 have signal.
 5. **Baseline, test + validation sets:** 20 test + 8 validation tasks × 4 attempts (112 trials), thinking off.
 6. **Exit criterion:** the split is frozen, and the baseline numbers are recorded for both sets.
@@ -516,7 +516,7 @@ Use **Qwen3.5-4B** (same `qwen3_5` architecture, about 7× faster) to check the 
 
 | Part | Estimate | Basis |
 |---|---|---|
-| Rollout | ~50 min per step, often longer | 160 trials (20 tasks × 8) at 16 concurrent (10 waves) × ~5 min mean trial (measured with the pilot). ~35 min at 24 concurrent. **The slowest trial sets the step time** when the loop is synchronous, so tasks with long timeouts stretch it |
+| Rollout | ~50 min per step, often longer | 160 trials (20 tasks × 8) at 16 concurrent (10 waves) × ~5 min mean trial (measured in the pilot). ~35 min at 24 concurrent. **The slowest trial sets the step time** when the loop is synchronous, so tasks with long timeouts stretch it |
 | Training | ~12 min per step | 160 × ~12k tokens ≈ 1.9M tokens × 6 × 27B FLOPs ÷ ~400 TFLOPS effective |
 | Offload, reload, adapter sync | ~1–3 min per step | Moving 54 GB of base weights between CPU and GPU in each direction |
 | **Total** | **~65–100 min per step → ~15–22 steps per day** | |
@@ -558,7 +558,7 @@ first, with no Miles changes.
 - **Serving:** the real Qwen3.6-27B in SGLang (bf16, and the official FP8 checkpoint), with a random r = 64
   adapter.
 - **Agent load:** `proto/agent_load.py` replays turn sizes and environment waits from 907 real trials
-  (`proto/load_profile.json`: the pilot, Qwen3-4B and Qwen3.5-27B, token counts and durations only).
+  (`proto/load_profile.json`: token counts and durations only).
 - **Training load:** `proto/train_proxy.py` has the model's exact layer shapes, flash attention and Miles'
   per-micro-batch pattern (old log-probs, forward, recompute, backward, Adam), and a ballast tensor for the
   rest of the 54 GB base. It does not run the delta-rule kernel (~2% of FLOPs).
@@ -725,7 +725,7 @@ post_training/
 
 Evaluation (Phase 4) reuses `../harbor` (scheduler, ledger, browser); no code here yet.
 
-Miles is used as an installed dependency. Our code is configs, thin wrappers, and checks, with no fork until something forces one. As in `../harbor/PLAN.md` §8: one module at a time, reviewed before the next.
+Miles is used as an installed dependency. Our code is configs, thin wrappers, and checks, with no fork until something forces one. One module at a time, reviewed before the next.
 
 ---
 
@@ -749,7 +749,7 @@ Miles is used as an installed dependency. Our code is configs, thin wrappers, an
      - verifier timeouts and crashes;
      - mid-episode errors.
    - **Exclude per attempt, not per group.** The excluded attempt gets loss mask 0 (`Sample.remove_sample`). The group's mean and std are computed over the remaining attempts, reusing Miles' own GRPO normalization (`grpo/infra_filter.py` via `--custom-reward-post-process-path`). If fewer than 4 of 8 remain, the whole group is masked (the std is too noisy). If more than 10% of a step is excluded, the run stops: that's an outage, not noise.
-   - **Why per attempt:** Miles' built-in path drops the whole group and refills it with 8 more trials. At a 2% infra rate that throws out ~15% of groups (1 − 0.98⁸), mostly good attempts, and adds ~1.5 waves per step. Applied to timeouts, it's unworkable: 60% of groups at the pilot's 10.7% timeout rate, 99.9% at Qwen3.5-27B's 63%, where the refills never end.
+   - **Why per attempt:** Miles' built-in path drops the whole group and refills it with 8 more trials. At a 2% infra rate that throws out ~15% of groups (1 − 0.98⁸), mostly good attempts, and adds ~1.5 waves per step. Applied to timeouts, it's unworkable: 60% of groups at a 10.7% timeout rate, 99.9% at Qwen3.5-27B's 63%, where the refills never end.
    - **Why timeouts stay failures:**
      - The policy causes them (long commands, loops, long replies), and the reward should push those down. In a group with 2 passes and 6 timeouts, scoring the timeouts 0 teaches "finish in time"; masking them leaves no comparison.
      - Masking them would let the policy escape a low reward by timing out.
@@ -777,7 +777,7 @@ Miles is used as an installed dependency. Our code is configs, thin wrappers, an
 | R1 | Native LoRA on 27B covers only attention in the 16 GQA layers (~42M params), which may be too small to learn much | Try Bridge with `all-linear` (Phase 2). Otherwise: accept the small scope and measure; or run QLoRA/Bridge from a patched spec; or move to Qwen3.5-35B-A3B, which Bridge LoRA lists |
 | R2 | Colocated phase switches run out of memory, or offload is slow | Phase 2 profiling. Reduce the context to 16k, or lower SGLang's `mem-fraction-static` |
 | R3 | Docker throughput sets the pace (slow steps, long tails); with 16 CPUs, contention causes false timeouts | 16–24 concurrent trials (D14), capped agent timeouts, async rollout later, a separate sandbox host if needed |
-| R4 | Too few of the 20 training tasks give signal for Qwen3.6-27B (Qwen3.5-27B: 11 of 20) | Phase 0 measures this. If too few, add training tasks from outside the test and validation sets (e.g. the 10 non-selected the pilot tasks not in validation: chess-best-move, circuit-fibsqrt, extract-elf, feal-differential-cryptanalysis, make-mips-interpreter, model-extraction-relu-logits, path-tracing-reverse, regex-chess, rstan-to-pystan, winning-avg-corewars), never from the test or validation set |
+| R4 | Too few of the 20 training tasks give signal for Qwen3.6-27B (Qwen3.5-27B: 11 of 20) | Phase 0 measures this. If too few, add training tasks from outside the test and validation sets (e.g. the 10 non-selected pilot tasks not in validation: chess-best-move, circuit-fibsqrt, extract-elf, feal-differential-cryptanalysis, make-mips-interpreter, model-extraction-relu-logits, path-tracing-reverse, regex-chess, rstan-to-pystan, winning-avg-corewars), never from the test or validation set |
 | R5 | The chat template rewrites history (thinking blocks), breaking TITO prefixes | Thinking off for now (D13). When it's turned on, use `preserve_thinking=true` (§3c) so the prompt stays a prefix extension |
 | R6 | `terminus-2` summarization rewrites history mid-trajectory, so token IDs no longer form one sequence | Summarization off (`HARBOR_TERMINUS_2_ENABLE_SUMMARIZE=false` in `scripts/agent_server.sh`, which also disables proactive summarization); trajectories end at the context limit (§2b, D10) |
 | R7 | Contamination: training on TB 2.1 then reporting TB 2.1 scores | D12. Never report official TB 2.1 numbers for an adapter trained on TB 2.1 tasks |

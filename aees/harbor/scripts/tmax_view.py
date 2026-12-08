@@ -175,7 +175,7 @@ def main(argv=None):
     ap.add_argument("--planned", type=int, required=True, help="trials planned (for settings; pass the same to the tracker)")
     ap.add_argument("--attempts", type=int, default=0, help="attempts per task, if uniform")
     ap.add_argument("--tasks", type=int, default=20)
-    ap.add_argument("--model", default="example-model")
+    ap.add_argument("--model", default="", help="model name shown on the page")
     ap.add_argument("--reasoning-effort", default="medium")
     ap.add_argument("--context", type=int, default=65536)
     ap.add_argument("--max-tokens", type=int, default=16384)

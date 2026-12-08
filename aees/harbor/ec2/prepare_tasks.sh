@@ -3,7 +3,7 @@
 #   1. check Docker can create enough networks for the planned concurrency
 #   2. download TB 2.1 task definitions and pre-pull the selected tasks' images
 #   3. run the oracle on the 20 selected tasks + the 4 deferred (Rosetta-blocked) tasks
-#   4. check the OpenAI key with a 4-token request
+#   4. check the API key with a 4-token request (KEY_CHECK_MODEL set)
 # Safe to re-run. Takes ~15-40 min, mostly image pulls.
 set -euo pipefail
 export PATH="$HOME/.local/bin:$PATH"
@@ -40,12 +40,14 @@ for t in $(cat "$HERE/state/tb21_selected_tasks.txt") $DEFERRED; do args+=(-i "t
 harbor run --dataset terminal-bench/terminal-bench-2-1 --agent oracle --env docker \
   -o "$JOBS" --job-name "ec2_oracle_$(date +%Y%m%d_%H%M)" -n 24 -r 0 -y "${args[@]}" | tail -15
 
-echo "== 4/4 OpenAI key check"
-KEY=$(grep '^OPENAI_API_KEY=' "$HOME/.config/harbor/.env" | cut -d= -f2-)
-curl -s https://api.openai.com/v1/chat/completions -H "Authorization: Bearer $KEY" \
-  -H "Content-Type: application/json" \
-  -d '{"model":"example-model","messages":[{"role":"user","content":"OK"}],"max_completion_tokens":4}' \
-  | jq -r 'if .choices then "API ok" else "API ERROR: \(.error.code) \(.error.message)" end'
+echo "== 4/4 API key check (KEY_CHECK_MODEL=<model name>; skipped when unset, e.g. for a self-hosted model)"
+if [ -n "${KEY_CHECK_MODEL:-}" ]; then
+  KEY=$(grep '^OPENAI_API_KEY=' "$HOME/.config/harbor/.env" | cut -d= -f2-)
+  curl -s "${KEY_CHECK_BASE:-https://api.openai.com/v1}/chat/completions" -H "Authorization: Bearer $KEY" \
+    -H "Content-Type: application/json" \
+    -d "{\"model\":\"$KEY_CHECK_MODEL\",\"messages\":[{\"role\":\"user\",\"content\":\"OK\"}],\"max_completion_tokens\":4}" \
+    | jq -r 'if .choices then "API ok" else "API ERROR: \(.error.code) \(.error.message)" end'
+fi
 
 cat <<'NEXT'
 
